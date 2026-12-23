@@ -19,6 +19,7 @@ import hashlib
 import html
 import json
 import logging
+import os
 import pickle
 import re
 import time
@@ -174,24 +175,45 @@ def segment_for_phobert(text: str) -> str:
 # ──────────────────────────────────────────────────────────
 # Wikidata Linker (với file cache)
 # ──────────────────────────────────────────────────────────
+CONTACT_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+|https?://\S+")
+
+
 class WikidataLinker:
     """
     Gọi Wikidata wbsearchentities API với:
       - File cache để tránh gọi lại
-      - Rate limiting (0.25s/request)
+      - Giãn nhịp theo giới hạn của Wikimedia: 200 yêu cầu/phút nếu khai báo email
+        hoặc trang web trong biến môi trường WIKIDATA_CONTACT, 10 yêu cầu/phút nếu không
+        (https://www.mediawiki.org/wiki/Wikimedia_APIs/Rate_limits)
+      - Bị chặn hoặc lỗi mạng: chờ rồi gửi lại, KHÔNG lưu kết quả lỗi vào cache
       - Type validation qua description
     """
 
     WIKIDATA_API = "https://www.wikidata.org/w/api.php"
-    REQUEST_INTERVAL = 0.25
-    HEADERS = {
-        "User-Agent": "TransMTL-OntoKG/1.0 (Vietnamese news research)"
-    }
+    REQUEST_INTERVAL = 0.35             # giây giữa hai yêu cầu, khi có khai báo liên hệ
+    REQUEST_INTERVAL_NO_CONTACT = 6.5   # khi không khai báo
+    RETRY_WAITS = (5, 10, 20, 40, 60)   # giây chờ trước mỗi lần gửi lại
+    MAX_FAILURES_IN_A_ROW = 3           # số yêu cầu lỗi liên tiếp thì dừng chương trình
+    # Lỗi tạm thời mà API trả về kèm mã HTTP 200
+    TEMPORARY_API_ERRORS = ("ratelimited", "maxlag", "readonly", "internal_api_error")
 
     def __init__(self, cache_path: str = "./data/wikidata_cache.json"):
         self.cache_path = Path(cache_path)
         self._cache: Dict[str, Optional[str]] = {}   # norm_key → wikidata_id or None
         self._last_request = 0.0
+        self.failures = 0                # số yêu cầu bỏ dở vì lỗi
+        self._failures_in_a_row = 0
+
+        self.contact = os.environ.get("WIKIDATA_CONTACT", "").strip()
+        if self.contact and not (self.contact.isascii() and CONTACT_RE.search(self.contact)):
+            LOGGER.warning("WIKIDATA_CONTACT phải là email hoặc địa chỉ trang web, "
+                           "bỏ qua giá trị: %s", self.contact)
+            self.contact = ""
+        self.headers = {
+            "User-Agent": f"TransMTL-OntoKG/1.0 ({self.contact or 'Vietnamese news research'})"
+        }
+        self.interval = (self.REQUEST_INTERVAL if self.contact
+                         else self.REQUEST_INTERVAL_NO_CONTACT)
         self._load_cache()
 
     def _load_cache(self):
@@ -209,31 +231,69 @@ class WikidataLinker:
         )
 
     def _rate_limit(self):
+        if not self._last_request and not self.contact:
+            LOGGER.warning("Chưa khai báo WIKIDATA_CONTACT nên chỉ gửi được khoảng 9 yêu "
+                           "cầu/phút tới Wikidata, rất chậm. Xem README.md mục 2.4.")
         elapsed = time.time() - self._last_request
-        if elapsed < self.REQUEST_INTERVAL:
-            time.sleep(self.REQUEST_INTERVAL - elapsed)
+        if elapsed < self.interval:
+            time.sleep(self.interval - elapsed)
         self._last_request = time.time()
 
-    def _search(self, query: str, lang: str = "vi") -> List[Dict[str, Any]]:
-        self._rate_limit()
-        params = {
+    def _request(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Gửi một yêu cầu; nếu bị chặn hoặc lỗi mạng thì chờ rồi gửi lại.
+
+        Trả về None khi vẫn không được: nơi gọi KHÔNG được lưu kết quả này vào cache.
+        """
+        reason = ""
+        for wait in (*self.RETRY_WAITS, None):
+            self._rate_limit()
+            retry_after = ""
+            try:
+                resp = requests.get(
+                    self.WIKIDATA_API, params=params, timeout=8, headers=self.headers,
+                )
+                if resp.status_code in (400, 414):
+                    return {}   # yêu cầu không hợp lệ (vd tên quá dài): gửi lại vô ích
+                retry_after = resp.headers.get("Retry-After", "")
+                resp.raise_for_status()
+                data = resp.json()
+                error = data.get("error", {}).get("code", "")
+                if not error.startswith(self.TEMPORARY_API_ERRORS):
+                    self._failures_in_a_row = 0
+                    return data
+                reason = error
+            except requests.HTTPError as e:
+                reason = f"HTTP {e.response.status_code}"
+            except (requests.RequestException, ValueError) as e:
+                reason = type(e).__name__
+            if wait is not None:
+                if retry_after.isdigit():
+                    wait = max(wait, int(retry_after))
+                LOGGER.warning("Wikidata chưa trả lời (%s), gửi lại sau %d giây.", reason, wait)
+                time.sleep(wait)
+
+        self.failures += 1
+        self._failures_in_a_row += 1
+        if self._failures_in_a_row >= self.MAX_FAILURES_IN_A_ROW:
+            self.save_cache()
+            raise SystemExit(
+                f"LỖI: không tra được Wikidata ({reason}). Kết quả đã tra được vẫn giữ trong "
+                f"{self.cache_path}. Hãy kiểm tra mạng và WIKIDATA_CONTACT, rồi chạy tiếp theo "
+                f"README.md mục 7."
+            )
+        return None
+
+    def _search(self, query: str, lang: str = "vi") -> Optional[List[Dict[str, Any]]]:
+        """Trả về None nếu không tra được (khác với [] là không có kết quả)."""
+        data = self._request({
             "action": "wbsearchentities",
             "search": query,
             "language": lang,
             "type": "item",
             "format": "json",
             "limit": 5,
-        }
-        try:
-            resp = requests.get(
-                self.WIKIDATA_API, params=params, timeout=8,
-                headers=self.HEADERS,   # ← THÊM DÒNG NÀY
-            )
-            resp.raise_for_status()
-            return resp.json().get("search", [])
-        except Exception as e:
-            LOGGER.debug("Wikidata API error for '%s': %s", query, e)
-            return []
+        })
+        return None if data is None else data.get("search", [])
 
     def _type_matches(self, description: str, label: str) -> bool:
         desc_lower = description.lower()
@@ -253,6 +313,8 @@ class WikidataLinker:
             return self._cache[cache_key]
 
         results = self._search(surface)
+        if results is None:
+            return None         # chưa tra được: không cache, để lần chạy sau tra lại
         wikidata_id = None
 
         for item in results:
@@ -281,21 +343,18 @@ class WikidataLinker:
         if cache_key in self._cache:
             return self._cache[cache_key] or []
 
-        self._rate_limit()
-        params = {
+        data = self._request({
             "action": "wbgetentities",
             "ids": wikidata_id,
             "props": "labels|aliases",
             "languages": "|".join(langs),
             "format": "json",
-        }
+        })
+        if data is None:
+            return []           # chưa tra được: không cache, để lần chạy sau tra lại
         surfaces: List[str] = []
         try:
-            resp = requests.get(
-                self.WIKIDATA_API, params=params, timeout=8, headers=self.HEADERS,
-            )
-            resp.raise_for_status()
-            ent = resp.json().get("entities", {}).get(wikidata_id, {})
+            ent = data.get("entities", {}).get(wikidata_id, {})
             for lang in langs:
                 lab = ent.get("labels", {}).get(lang, {}).get("value")
                 if lab:
@@ -744,6 +803,9 @@ class Module3EntityLinker:
         self.registry.save(registry_pkl)
         if self.wikidata:
             self.wikidata.save_cache()
+            if self.wikidata.failures:
+                LOGGER.warning("%d yêu cầu tới Wikidata không thành công và chưa được lưu; "
+                               "chạy lại Module 3 để tra tiếp.", self.wikidata.failures)
         LOGGER.info("Done. %d processed, %d errors → %s", processed, errors, output_jsonl)
 
 
@@ -751,7 +813,6 @@ class Module3EntityLinker:
 # MAIN
 # ──────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    import os
     DATA = os.environ.get("OKG_DATA_DIR", "./data")
     device = os.environ.get("OKG_DEVICE", "cuda")
     linker = Module3EntityLinker(
