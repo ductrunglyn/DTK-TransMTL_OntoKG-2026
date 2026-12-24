@@ -133,22 +133,6 @@ def ensure_decoder_sos(tgt_sum, model, device):
     return tgt_sum
 
 
-def subword_labels_to_word_labels_fallback(sub_labels, token_map, n_words):
-    """Fallback subword -> word mapping: keep the label with the highest priority."""
-    word_labels = [0] * n_words
-    priority    = {4: 5, 1: 4, 3: 3, 2: 2, 0: 1}
-    for sw_idx, sw_label in enumerate(sub_labels):
-        if sw_idx >= len(token_map):
-            break
-        widx = token_map[sw_idx]
-        if widx is None or widx < 0 or widx >= n_words:
-            continue
-        cur = word_labels[widx]
-        if priority.get(int(sw_label), 0) > priority.get(int(cur), 0):
-            word_labels[widx] = int(sw_label)
-    return word_labels
-
-
 def load_checkpoint_state(path_weight: str, device: torch.device) -> dict:
     """Load a checkpoint and strip the 'module.' prefix left by DataParallel."""
     if not os.path.exists(path_weight):

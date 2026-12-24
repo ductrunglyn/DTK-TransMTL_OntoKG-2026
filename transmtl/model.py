@@ -624,6 +624,11 @@ class TransformerMTL(nn.Module):
                         if tuple(seq[i: i + n_gram_block - 1]) == cur_prefix:
                             log_probs[idx, seq[i + n_gram_block - 1]] = -float("inf")
 
+            done_t = torch.tensor(done, dtype=torch.bool, device=device)
+            log_probs[~done_t, self.pad_idx] = -float("inf")
+            log_probs[done_t] = -float("inf")
+            log_probs[done_t, self.pad_idx] = 0.0
+
             next_scores = (beam_scores.unsqueeze(-1) + log_probs).view(
                 batch_size, beam_size * self.vocab_size
             )

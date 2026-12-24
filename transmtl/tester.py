@@ -2,17 +2,22 @@ import logging
 import time
 import numpy as np
 import torch
-from rouge_score import rouge_scorer
 
-from .data import get_loaders, get_loader_for_csv, subword_labels_to_word_labels
+from .data import get_loaders, get_loader_for_csv
 from .model import TransformerMTL
-from .preprocessing import load_fasttext_bin_embeddings, seed_everything, ids_to_text, convert_tags_to_keyphrases
+from .preprocessing import load_fasttext_bin_embeddings, seed_everything, ids_to_text
 from .losses import (
     compute_summary_loss_from_logits,
     compute_summary_loss_from_logprobs,
-    subword_labels_to_word_labels_fallback,
     load_checkpoint_state,
     ensure_decoder_sos,
+)
+from .evaluation import (
+    bioes_to_keyphrases,
+    cut_at_eos,
+    evaluate_keyphrase_full,
+    make_rouge_scorer,
+    novel_ngram_ratio,
 )
 from .bridge import OntoKGBridge
 
@@ -26,6 +31,7 @@ def _decode_ids_to_text(ids, tokenizer, idx2word, pad_idx, cls_idx, sep_idx):
     """Decode with tokenizer.decode() so that byte-level BPE pieces are joined correctly
     ("ng" + "ày" -> "ngày", not "ng ày"). Falls back to ids_to_text() without a tokenizer.
     """
+    ids = cut_at_eos(ids, sep_idx)
     filtered = [
         int(i) for i in ids
         if i != pad_idx
@@ -145,9 +151,10 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
     elif use_ontokg:
         logger.info(f"OntoKG test_mode={test_mode}: static graph lookup by article_id.")
 
-    scorer       = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], use_stemmer=False)
+    scorer       = make_rouge_scorer(["rouge1", "rouge2", "rougeL"])
     rouge1_list  = []; rouge2_list = []; rougel_list = []
     all_pred_kws = []; all_gold_kws = []
+    all_pred_sums = []; all_src_texts = []
     total_sum_loss = 0.0; total_key_loss = 0.0; n_samples = 0
     dump_records = [] if dump_preds_path else None
 
@@ -156,24 +163,16 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
 
     with torch.no_grad():
         for batch in test_loader:
-            article_ids = None
-            if len(batch) == 8:
-                src, tgt_sum, attn, labels, raw_texts, token_maps, word_texts, article_ids = batch
-            elif len(batch) == 7:
-                src, tgt_sum, attn, labels, raw_texts, token_maps, word_texts = batch
-            else:
-                src, tgt_sum, attn, labels = batch[:4]
-                raw_texts = None; token_maps = None; word_texts = None
+            src, tgt_sum, attn, labels, raw_texts, article_ids, keywords = batch
 
             src    = src.to(device); tgt_sum = tgt_sum.to(device); labels = labels.to(device)
             B_cur  = src.size(0)
 
             # Subgraphs of the batch: from the article text (offline/online) or by article_id (static)
-            if augmenter is not None and raw_texts is not None:
+            if augmenter is not None:
                 kg_batch = augmenter.build_kg_batch(list(raw_texts), mode=test_mode)
             else:
-                kg_batch = (bridge.build_kg_batch(article_ids)
-                            if (bridge is not None and article_ids is not None) else None)
+                kg_batch = bridge.build_kg_batch(article_ids)
 
             # The target must start with SOS, as in training
             tgt_sum_sos = ensure_decoder_sos(tgt_sum, model, device)
@@ -205,18 +204,6 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
             tgt_np = tgt_sum_sos.cpu().numpy()
 
             for i in range(B_cur):
-                if word_texts is not None:
-                    token_words = word_texts[i]
-                else:
-                    token_ids   = src.cpu().numpy()[i].tolist()
-                    token_words = [
-                        idx2word[int(idx)] if 0 <= int(idx) < len(idx2word) else "<unk>"
-                        for idx in token_ids if int(idx) != pad_idx
-                    ]
-                num_words = len(token_words)
-
-                subword_len = len(token_maps[i]) if token_maps is not None else src.size(1)
-
                 ref_ids  = tgt_np[i].tolist()
                 ref_text = _decode_ids_to_text(
                     ref_ids, tokenizer, idx2word, pad_idx, model.cls_idx, model.sep_idx
@@ -240,46 +227,19 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
                 except Exception as e:
                     logger.debug(f"ROUGE scoring failed sample {i}: {e}")
 
-                # Keyphrases: subword tags -> word-level phrases
-                if key_decoded is not None:
-                    sub_pred = [int(x) for x in key_decoded[i][:subword_len]]
-                else:
-                    sub_pred = []
-                label_row = labels.cpu().numpy()[i].tolist()
-                sub_gold  = [int(x) for x in label_row[:subword_len]]
-
-                if token_maps is not None and num_words > 0:
-                    token_map = token_maps[i]
-                    if not token_map:
-                        token_map = list(range(subword_len))
-                    try:
-                        if callable(subword_labels_to_word_labels):
-                            word_pred_labels = subword_labels_to_word_labels(
-                                sub_pred, token_map, num_words
-                            ) if sub_pred else [0] * num_words
-                            word_gold_labels = subword_labels_to_word_labels(
-                                sub_gold, token_map, num_words
-                            )
-                        else:
-                            raise Exception("not callable")
-                    except Exception:
-                        word_pred_labels = subword_labels_to_word_labels_fallback(
-                            sub_pred, token_map, num_words
-                        ) if sub_pred else [0] * num_words
-                        word_gold_labels = subword_labels_to_word_labels_fallback(
-                            sub_gold, token_map, num_words
-                        )
-                else:
-                    word_pred_labels = sub_pred[:num_words] if sub_pred else []
-                    word_gold_labels = sub_gold[:num_words]
-
-                _pk = convert_tags_to_keyphrases(word_pred_labels, token_words) if word_pred_labels else []
-                _gk = convert_tags_to_keyphrases(word_gold_labels, token_words) if word_gold_labels else []
+                n_tok   = int(attn[i].sum())
+                offsets = tokenizer.encode(raw_texts[i]).offsets[:n_tok]
+                _pk = (bioes_to_keyphrases(key_decoded[i][:n_tok], offsets, raw_texts[i])
+                       if key_decoded is not None else [])
+                _gk = keywords[i]
                 all_pred_kws.append(_pk)
                 all_gold_kws.append(_gk)
+                all_pred_sums.append(pred_text)
+                all_src_texts.append(raw_texts[i])
                 if dump_records is not None:
                     dump_records.append({"pred_kws": _pk, "gold_kws": _gk,
-                                         "r1": _r1, "r2": _r2, "rl": _rl})
+                                         "r1": _r1, "r2": _r2, "rl": _rl,
+                                         "pred_sum": pred_text, "ref_sum": ref_text})
                 n_samples += 1
 
             batch_sum_loss = float(
@@ -309,35 +269,37 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
     rouge2 = float(np.mean(rouge2_list)) if rouge2_list else 0.0
     rougel = float(np.mean(rougel_list)) if rougel_list else 0.0
 
-    from .evaluation import evaluate_keyphrase_lists
-    key_metrics  = evaluate_keyphrase_lists(all_pred_kws, all_gold_kws)
+    key_full     = evaluate_keyphrase_full(all_pred_kws, all_gold_kws, all_src_texts)
+    key_metrics  = key_full["micro"]
+    combine      = (rougel + key_metrics["F1-score"]) / 2
+    novel        = {n: float(np.mean([novel_ngram_ratio(p, t, n) for p, t in zip(all_pred_sums, all_src_texts)]))
+                    if all_pred_sums else 0.0 for n in (1, 2, 3)}
     avg_sum_loss = total_sum_loss / n_samples if n_samples > 0 else 0.0
     avg_key_loss = total_key_loss / n_samples if n_samples > 0 else 0.0
 
-    logger.info("=== FINAL TEST RESULTS ===")
-    logger.info(f"Mode: {'MMoE' if use_mmoe else 'Direct'} | Copy: ON")
-    logger.info(f"Avg Summary Loss: {avg_sum_loss:.4f}")
-    logger.info(f"Avg Key Loss:     {avg_key_loss:.4f}")
-    logger.info(f"ROUGE-1: {rouge1:.4f}")
-    logger.info(f"ROUGE-2: {rouge2:.4f}")
-    logger.info(f"ROUGE-L: {rougel:.4f}")
-    logger.info(
+    lines = [
+        f"=== FINAL TEST RESULTS ({'MMoE' if use_mmoe else 'Direct'} | Copy: ON) ===",
+        f"Avg Summary Loss: {avg_sum_loss:.4f}",
+        f"Avg Key Loss:     {avg_key_loss:.4f}",
+        f"ROUGE-1: {rouge1:.4f}",
+        f"ROUGE-2: {rouge2:.4f}",
+        f"ROUGE-L: {rougel:.4f}",
         f"Keyphrase F1: {key_metrics['F1-score']:.4f} "
-        f"(P: {key_metrics['Precision']:.4f}, R: {key_metrics['Recall']:.4f})"
-    )
+        f"(P: {key_metrics['Precision']:.4f}, R: {key_metrics['Recall']:.4f})",
+        f"Combine: {combine:.4f}",
+        f"Keyphrase macro F1: {key_full['macro_F1']:.4f}",
+    ]
+    for name in ("present", "absent"):
+        m = key_full[name]
+        lines.append(f"{name.capitalize()} keyphrase F1: {m['F1-score']:.4f} "
+                     f"(P: {m['Precision']:.4f}, R: {m['Recall']:.4f})")
+    lines += [f"Novel {n}-gram: {novel[n]:.4f}" for n in (1, 2, 3)]
+    for line in lines:
+        logger.info(line)
 
     result_txt_path = path_weight.replace(".pt", "_test_results.txt")
     with open(result_txt_path, "w", encoding="utf-8") as f:
-        f.write(f"=== FINAL TEST RESULTS ({'MMoE' if use_mmoe else 'Direct'} | Copy: ON) ===\n")
-        f.write(f"Avg Summary Loss: {avg_sum_loss:.4f}\n")
-        f.write(f"Avg Key Loss:     {avg_key_loss:.4f}\n")
-        f.write(f"ROUGE-1: {rouge1:.4f}\n")
-        f.write(f"ROUGE-2: {rouge2:.4f}\n")
-        f.write(f"ROUGE-L: {rougel:.4f}\n")
-        f.write(
-            f"Keyphrase F1: {key_metrics['F1-score']:.4f} "
-            f"(P: {key_metrics['Precision']:.4f}, R: {key_metrics['Recall']:.4f})\n"
-        )
+        f.write("\n".join(lines) + "\n")
 
     return {
         "avg_sum_loss": avg_sum_loss,
@@ -346,5 +308,8 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
         "rouge2": rouge2,
         "rougeL": rougel,
         "key_metrics": key_metrics,
+        "key_full": key_full,
+        "combine": combine,
+        "novel_ngram": novel,
         "n_samples": n_samples,
     }

@@ -8,12 +8,10 @@ import torch.nn as nn
 import unicodedata
 import hashlib
 import re
-from typing import Tuple, List, Dict, Optional
+from typing import Tuple, List, Optional
 import pandas as pd
 import torch
 from tokenizers import ByteLevelBPETokenizer
-
-from conf import LABELS
 
 try:
     import fasttext
@@ -167,13 +165,6 @@ def ensure_tokenizer_for_csv(csv_file, vocab_size, min_frequency, tokenizer_dir=
         logger.warning("Could not write corpus checksum file.")
     return tokenizer_dir
 
-# Word spans of a text (whitespace-based)
-def get_word_spans(text: str) -> List[Tuple[str, int, int]]:
-    spans = []
-    for m in re.finditer(r'\S+', text):
-        spans.append((m.group(0), m.start(), m.end()))
-    return spans
-
 # Normalise a keyword for matching (strip surrounding punctuation, lower-case)
 def normalize_keyword_for_matching(kw: str) -> str:
     if kw is None:
@@ -210,53 +201,6 @@ def find_token_span_for_keyword(raw_text: str, token_offsets: List[Tuple[int, in
             out_spans.append((tok_start, tok_end))
         start = idx + 1
     return out_spans
-
-# Convert subword BIOES tags to word-level keyphrases (for evaluation)
-def subword_labels_to_word_labels(subword_labels: List[int], token_to_word_map: List[int], num_words: int, labels_map: Dict[str,int] = LABELS) -> List[int]:
-    O = labels_map["O"]; B = labels_map["B"]; I = labels_map["I"]; E = labels_map["E"]; S = labels_map["S"]
-    word_labels = [O] * num_words
-    n = len(subword_labels)
-    i = 0
-    while i < n:
-        tag = int(subword_labels[i])
-        if tag == O:
-            i += 1
-            continue
-        # Single-token keyphrase
-        if tag == S:
-            w = token_to_word_map[i]
-            if 0 <= w < num_words:
-                word_labels[w] = S
-            i += 1
-            continue
-        # B: extend to the matching E
-        if tag == B:
-            j = i
-            while j < n and int(subword_labels[j]) != E:
-                j += 1
-            if j >= n:
-                # No E found: end the span at the last non-O token
-                j = i
-                while j + 1 < n and int(subword_labels[j + 1]) in (I,):
-                    j += 1
-            w_start = token_to_word_map[i]
-            w_end = token_to_word_map[j]
-            if w_start == w_end:
-                if 0 <= w_start < num_words:
-                    word_labels[w_start] = S
-            else:
-                if 0 <= w_start < num_words:
-                    word_labels[w_start] = B
-                for w in range(w_start + 1, w_end):
-                    if 0 <= w < num_words:
-                        word_labels[w] = I
-                if 0 <= w_end < num_words:
-                    word_labels[w_end] = E
-            i = j + 1
-            continue
-        # Unexpected I/E tag: skip it
-        i += 1
-    return word_labels
 
 def load_fasttext_bin_embeddings(word2idx, bin_path, d_model, pad_idx=0):
     """Build the embedding matrix from a fastText .bin file."""
@@ -329,34 +273,3 @@ def ids_to_text(ids: List[int], idx2word: List[str], pad_idx: int, cls_idx: Opti
             w = "<unk>"
         words.append(w)
     return " ".join(words).strip()
-
-def convert_tags_to_keyphrases(tag_seq: List[int], token_words: List[str]) -> List[str]:
-    kws = []
-    cur = []
-    for tag, word in zip(tag_seq, token_words):
-        if tag == 0: 
-            if cur: kws.append(" ".join(cur)); cur = []
-        elif tag == 4:
-            if cur: kws.append(" ".join(cur)); cur = []
-            kws.append(word)
-        elif tag == 1:
-            if cur: kws.append(" ".join(cur))
-            cur = [word]
-        elif tag == 2:
-            if cur: cur.append(word)
-            else: cur = [word] 
-        elif tag == 3:
-            if cur: cur.append(word); kws.append(" ".join(cur)); cur = []
-            else: kws.append(word); cur = []
-    if cur: kws.append(" ".join(cur))
-
-    out = []
-    for k in kws:
-        kk = " ".join(k.strip().split()).lower()
-        if kk: out.append(kk)
-    seen = set(); final = []
-    for x in out:
-        if x not in seen: final.append(x); seen.add(x)
-    return final
-
-

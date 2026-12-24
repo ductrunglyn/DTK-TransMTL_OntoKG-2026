@@ -5,11 +5,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.optim import AdamW
-from rouge_score import rouge_scorer
 from .data import get_loaders, get_loaders_presplit
 from .model import TransformerMTL
-from .preprocessing import load_fasttext_bin_embeddings, seed_everything, convert_tags_to_keyphrases
-from .evaluation import evaluate_keyphrase_lists
+from .preprocessing import load_fasttext_bin_embeddings, seed_everything
+from .evaluation import bioes_to_keyphrases, cut_at_eos, evaluate_keyphrase_lists, make_rouge_scorer
 from .bridge import OntoKGBridge
 from .losses import (
     compute_summary_loss_from_logits,
@@ -18,7 +17,6 @@ from .losses import (
     compute_entropy_regularizer,
     combine_task_losses,
     ensure_decoder_sos,
-    subword_labels_to_word_labels_fallback,
     load_checkpoint_state,
 )
 logger = logging.getLogger("train_v2")
@@ -47,6 +45,7 @@ def _param_count(params):
     return sum(p.numel() for p in params if p is not None)
 # Decode ids to text with tokenizer.decode() (BPE-aware)
 def _decode_ids_to_text(ids, tokenizer, idx2word, pad_idx, cls_idx, sep_idx):
+    ids = cut_at_eos(ids, sep_idx)
     filtered = [
         int(i) for i in ids
         if i != pad_idx
@@ -75,17 +74,6 @@ def _compute_summary_loss(out, tgt_sum, pad_idx, ignore_index, label_smoothing, 
         gold    = tgt_sum[:, 1: 1 + pred_lg.size(1)].to(pred_lg.device)
         return compute_summary_loss_from_logits(pred_lg, gold, pad_idx, ignore_index, label_smoothing)
     return torch.tensor(0.0, device=device)
-# Unpack a batch (8-tuple that includes article_ids)
-def _unpack_batch(batch):
-    if len(batch) == 8:
-        src, tgt_sum, attn, labels, raw_texts, token_maps, word_texts, article_ids = batch
-    elif len(batch) == 7:
-        src, tgt_sum, attn, labels, raw_texts, token_maps, word_texts = batch
-        article_ids = None
-    else:
-        src, tgt_sum, attn, labels = batch[:4]
-        raw_texts = token_maps = word_texts = article_ids = None
-    return src, tgt_sum, attn, labels, raw_texts, token_maps, word_texts, article_ids
 def train_one_epoch(
     model, train_loader, optimizer_model, optimizer_w, device,
     pad_idx, ignore_index, label_smoothing, entropy_lambda, clip_norm,
@@ -104,7 +92,7 @@ def train_one_epoch(
     params = [p for p in model.parameters() if p.requires_grad and p is not model.weight_logits]
     eps    = 1e-8
     for batch in train_loader:
-        src, tgt_sum, attn, labels, raw_texts, token_maps, word_texts, article_ids = _unpack_batch(batch)
+        src, tgt_sum, attn, labels, raw_texts, article_ids, keywords = batch
         src     = src.to(device)
         tgt_sum = tgt_sum.to(device)
         labels  = labels.to(device)
@@ -203,7 +191,7 @@ def train_one_epoch(
     return sum_batch_loss / n_examples if n_examples > 0 else 0.0, avg_sum, avg_key
 def validate(
     model, val_loader, device, pad_idx, ignore_index, label_smoothing,
-    idx2word, tokenizer=None, use_fallback_mapper=False, bridge=None,
+    idx2word, tokenizer=None, bridge=None,
     rouge_max_samples=2500,  # number of samples decoded to compute ROUGE
 ):
     model.eval()
@@ -214,15 +202,10 @@ def validate(
     rouge1_scores = []
     all_pred_kws  = []
     all_gold_kws  = []
-    scorer        = rouge_scorer.RougeScorer(["rouge1"], use_stemmer=False)
-    try:
-        from .data import subword_labels_to_word_labels
-    except Exception:
-        subword_labels_to_word_labels = None
-    use_fallback = (subword_labels_to_word_labels is None) or use_fallback_mapper
+    scorer        = make_rouge_scorer(["rouge1"])
     with torch.no_grad():
         for batch in val_loader:
-            src, tgt_sum, attn, labels, raw_texts, token_maps, word_texts, article_ids = _unpack_batch(batch)
+            src, tgt_sum, attn, labels, raw_texts, article_ids, keywords = batch
             src     = src.to(device)
             tgt_sum = tgt_sum.to(device)
             labels  = labels.to(device)
@@ -248,11 +231,6 @@ def validate(
             B      = src.size(0)
             tgt_np = tgt_sum_sos.cpu().numpy()
             for i in range(B):
-                token_words = word_texts[i] if word_texts is not None else [
-                    idx2word[int(idx)] if 0 <= int(idx) < len(idx2word) else "<unk>"
-                    for idx in src.cpu().numpy()[i].tolist() if int(idx) != pad_idx
-                ]
-                num_words = len(token_words)
                 if gen_ids_list is not None:
                     ref_text = _decode_ids_to_text(
                         tgt_np[i].tolist(), tokenizer, idx2word, pad_idx, model.cls_idx, model.sep_idx
@@ -265,27 +243,13 @@ def validate(
                         rouge1_scores.append(score["rouge1"].fmeasure)
                     except Exception:
                         pass
-                token_map = token_maps[i] if token_maps is not None else None
-                label_row = labels.cpu().numpy()[i].tolist()
-                sub_len   = min(len(token_map), len(label_row)) if token_map is not None else len(label_row)
-                sub_pred  = [int(x) for x in key_dec_np[i][:sub_len]] if key_dec_np is not None else []
-                sub_gold  = [int(x if x != ignore_index else 0) for x in label_row[:sub_len]]
-                if token_map is not None and num_words > 0:
-                    mapper = (
-                        subword_labels_to_word_labels_fallback if use_fallback
-                        else subword_labels_to_word_labels
-                    )
-                    word_pred_labels = mapper(sub_pred, token_map, num_words) if sub_pred else [0] * num_words
-                    word_gold_labels = mapper(sub_gold, token_map, num_words)
-                else:
-                    word_pred_labels = sub_pred[:num_words] if sub_pred else []
-                    word_gold_labels = sub_gold[:num_words]
+                n_tok = int(attn[i].sum())
+                offsets = tokenizer.encode(raw_texts[i]).offsets[:n_tok]
                 all_pred_kws.append(
-                    convert_tags_to_keyphrases(word_pred_labels, token_words) if word_pred_labels else []
+                    bioes_to_keyphrases(key_dec_np[i][:n_tok], offsets, raw_texts[i])
+                    if key_dec_np is not None else []
                 )
-                all_gold_kws.append(
-                    convert_tags_to_keyphrases(word_gold_labels, token_words) if word_gold_labels else []
-                )
+                all_gold_kws.append(keywords[i])
                 val_n += 1
             val_sum_loss += float(loss_s.item()) * B
             val_key_loss += float(loss_k.item()) * B
@@ -467,7 +431,6 @@ def train_model(
     best_rouge1_seen   = 0.0  # best validation ROUGE-1 so far
     no_improve_counter = 0
     epochs_since_best  = 0
-    use_fallback_mapper = False
     # Rescue: the CRF can collapse to predicting only O. Keep a copy of the keyphrase branch at
     # its best F1; if F1 drops below half of that, restore the copy and clear its AdamW state.
     best_key_f1          = 0.0
@@ -500,8 +463,7 @@ def train_model(
         )
         val_res = validate(
             model, val_loader, device, pad_idx, ignore_index, label_smoothing,
-            idx2word, tokenizer=tokenizer, use_fallback_mapper=use_fallback_mapper,
-            bridge=bridge,
+            idx2word, tokenizer=tokenizer, bridge=bridge,
         )
         scheduler.step(val_res["val_sum_loss"])
         w_print = torch.softmax(

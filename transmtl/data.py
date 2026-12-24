@@ -11,7 +11,7 @@ from conf import IGNORE_INDEX, LABELS, LEN_IN, LEN_OUT, PAD_IDX
 from .preprocessing import *
 logger = logging.getLogger("data_utils")
 logger.setLevel(logging.INFO)
-# Dataset: BPE tokens, token-to-word maps and subword-level BIOES labels
+# Dataset: BPE tokens and subword-level BIOES labels
 class MultiTaskDataset(Dataset):
     def __init__(self, csv_file: str, tokenizer_dir: str = "vocab_subword", max_len_in: int = LEN_IN, max_len_out: int = LEN_OUT,
                  add_special_tokens: bool = True, allow_overlapping: bool = False, vocab_size: int = 30000, min_frequency: int = 2,
@@ -48,11 +48,9 @@ class MultiTaskDataset(Dataset):
 
         texts_tokens: List[List[str]] = []
         summaries_tokens: List[List[str]] = []
-        keywords_tokenized: List[List[List[str]]] = []
         # Per-sample maps for evaluation
         self.raw_texts: List[str] = []
-        self.token_to_word_maps: List[List[int]] = []
-        self.word_texts_list: List[List[str]] = []
+        self.keywords_text: List[List[str]] = []
         # Character offsets (start, end) of each subword token
         self.token_offsets_list: List[List[Tuple[int, int]]] = []
         logger.info("Tokenizing dataset texts with BPE tokenizer...")
@@ -73,46 +71,10 @@ class MultiTaskDataset(Dataset):
             texts_tokens.append(t_tokens)
             self.raw_texts.append(txt)
             self.token_offsets_list.append(t_offsets)
-            # Word spans and token -> word map
-            words_spans = get_word_spans(txt)
-            word_texts = [w for (w, s, e) in words_spans]
-            self.word_texts_list.append(word_texts)
-            token_to_word = []
-            for (ts, te) in t_offsets:
-                w_idx = None
-                for idx_w, (_, ws, we) in enumerate(words_spans):
-                    if ts >= ws and te <= we:
-                        w_idx = idx_w
-                        break
-                    # Fallback: the token partly overlaps the word
-                    if (ts < we and te > ws):
-                        w_idx = idx_w
-                        break
-                if w_idx is None:
-                    # Fallback: nearest word by start position
-                    nearest = None
-                    min_dist = None
-                    for idx_w, (_, ws, we) in enumerate(words_spans):
-                        d = abs(ts - ws)
-                        if min_dist is None or d < min_dist:
-                            min_dist = d
-                            nearest = idx_w
-                    w_idx = nearest if nearest is not None else 0
-                token_to_word.append(int(w_idx))
-            self.token_to_word_maps.append(token_to_word)
             enc_sum = tokenizer.encode(sumry)
             s_tokens = enc_sum.tokens
             summaries_tokens.append(s_tokens)
-            kw_list = []
-            for kw in kw_items:
-                kw = kw.strip()
-                if not kw:
-                    continue
-                enc_kw = tokenizer.encode(normalize_text(kw))
-                kw_tokens = enc_kw.tokens
-                if kw_tokens:
-                    kw_list.append(kw_tokens)
-            keywords_tokenized.append(kw_list)
+            self.keywords_text.append(kw_items)
         try:
             vocab_map = tokenizer.get_vocab()
         except Exception:
@@ -160,7 +122,7 @@ class MultiTaskDataset(Dataset):
                 t_tokens = t_tokens[:max_len_in]
             attn = [1] * len(ids)
             # Match keywords by character span to create subword-level BIOES labels
-            kw_list = keywords_tokenized[i]
+            kw_list = self.keywords_text[i]
             token_offsets = self.token_offsets_list[i]
             raw_txt = self.raw_texts[i]
             labels_tok, kw_spans = self._keywords_to_bioes_subword(t_tokens, token_offsets, raw_txt, kw_list, LABELS, allow_overlapping=self.allow_overlapping)
@@ -186,18 +148,12 @@ class MultiTaskDataset(Dataset):
             self.summaries_ids.append(s_ids)
             self.keyword_maps.append(kw_spans)
     def _keywords_to_bioes_subword(self, tokens: List[str], token_offsets: List[Tuple[int, int]], raw_text: str,
-                                   keywords: List[List[str]], labels2idx: Dict[str,int], allow_overlapping: bool = False):
+                                   keywords: List[str], labels2idx: Dict[str,int], allow_overlapping: bool = False):
         n = len(tokens)
         O = labels2idx["O"]; B = labels2idx["B"]; I = labels2idx["I"]; E = labels2idx["E"]; S = labels2idx["S"]
         labels = [O] * n
         keyword_spans = []
-        raw_kws = []
         for kw in keywords:
-            if isinstance(kw, list):
-                raw_kws.append(" ".join(kw))
-            else:
-                raw_kws.append(str(kw))
-        for kw in raw_kws:
             kw_norm = normalize_keyword_for_matching(kw)
             if not kw_norm:
                 keyword_spans.append("")
@@ -242,18 +198,17 @@ class MultiTaskDataset(Dataset):
             torch.tensor(self.attention_masks[idx], dtype=torch.long),
             torch.tensor(self.labels[idx], dtype=torch.long),
             self.raw_texts[idx],
-            self.token_to_word_maps[idx],
-            self.word_texts_list[idx],
             self.article_ids[idx],
+            self.keywords_text[idx],
         )
-# Collator: dynamic padding; text and maps are passed through as lists
+# Collator: dynamic padding; texts, article ids and keyphrases are passed through as lists
 class CollateCPU:
     def __init__(self, pad_idx: int, vocab_size: int, ignore_idx: int = IGNORE_INDEX):
         self.pad_idx = int(pad_idx)
         self.vocab_size = int(vocab_size)
         self.ignore_idx = ignore_idx
     def __call__(self, batch):
-        src_batch, s_batch, attn_batch, lbl_batch, raw_texts, token_maps, word_texts, article_ids = zip(*batch)
+        src_batch, s_batch, attn_batch, lbl_batch, raw_texts, article_ids, keywords = zip(*batch)
         src = pad_sequence(src_batch, batch_first=True, padding_value=self.pad_idx)
         s_ids = pad_sequence(s_batch, batch_first=True, padding_value=self.pad_idx)
         attn = pad_sequence(attn_batch, batch_first=True, padding_value=0)
@@ -265,7 +220,7 @@ class CollateCPU:
                 attn = attn.masked_fill(bad_mask, 0)
         except Exception:
             pass
-        return src, s_ids, attn, labels, list(raw_texts), list(token_maps), list(word_texts), list(article_ids)
+        return src, s_ids, attn, labels, list(raw_texts), list(article_ids), list(keywords)
 # Legacy loaders: split one CSV into train/val/test
 def get_loaders(data_path, len_in, len_out, num_workers, batch_size, val_ratio=0.2, test_ratio=0.2,
                 seed=42, tokenizer_dir: str = "vocab_subword", vocab_size: int = 40000,
