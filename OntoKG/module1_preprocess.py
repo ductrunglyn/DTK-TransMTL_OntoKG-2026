@@ -34,9 +34,6 @@ except Exception:
     uts_sent_tokenize = None
 
 
-# =========================
-# Logging
-# =========================
 LOGGER = logging.getLogger("module1_preprocess")
 LOGGER.setLevel(logging.INFO)
 if not LOGGER.handlers:
@@ -47,9 +44,7 @@ if not LOGGER.handlers:
     LOGGER.addHandler(stream_handler)
 
 
-# =========================
-# Regex
-# =========================
+# Regular expressions
 WHITESPACE_RE = re.compile(r"\s+")
 CONTROL_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -71,9 +66,7 @@ OPTIONAL_COLUMNS = [
 ]
 
 
-# =========================
 # Helper functions
-# =========================
 def _is_missing(value: Any) -> bool:
     if value is None:
         return True
@@ -84,14 +77,8 @@ def _is_missing(value: Any) -> bool:
 
 
 def normalize_text_field(value: Any) -> str:
-    """
-    Chuẩn hóa một trường text:
-    - xử lý missing
-    - unescape HTML
-    - chuẩn hóa Unicode NFC
-    - xóa control chars
-    - bỏ HTML tags
-    - gộp khoảng trắng
+    """Clean one text field: missing values, HTML entities and tags, Unicode NFC,
+    control characters and repeated spaces.
     """
     if _is_missing(value):
         return ""
@@ -115,9 +102,7 @@ def normalize_text_field(value: Any) -> str:
 
 
 def normalize_keyword_item(value: Any) -> str:
-    """
-    Chuẩn hóa keyword phrase nhưng không ép lower-case để giữ nguyên tên riêng.
-    """
+    """Normalise a keyphrase without lower-casing it, so that proper names keep their form."""
     text = normalize_text_field(value)
     if not text:
         return ""
@@ -129,9 +114,7 @@ def normalize_keyword_item(value: Any) -> str:
 
 
 def normalize_topic_item(value: Any) -> str:
-    """
-    Chuẩn hóa topic thành token ổn định.
-    Ví dụ:
+    """Turn a topic into a stable token:
       "con nguoi" -> "con_nguoi"
       "Giáo dục"  -> "giáo_dục"
     """
@@ -147,12 +130,11 @@ def normalize_topic_item(value: Any) -> str:
 
 
 def parse_list_like(value: Any) -> List[str]:
-    """
-    Parse các dạng:
+    """Parse a list field given as:
     - list/tuple/set
-    - string kiểu "['a', 'b']"
-    - string ngăn cách bằng dấu phẩy/chấm phẩy
-    - scalar
+    - a string such as "['a', 'b']"
+    - a string separated by commas or semicolons
+    - a scalar
     """
     if _is_missing(value):
         return []
@@ -221,10 +203,7 @@ def split_sentences(text: str) -> List[str]:
 
 
 def segment_vietnamese(text: str) -> str:
-    """
-    Trả về chuỗi đã tách từ kiểu underthesea, giữ dấu gạch dưới.
-    Dùng cho PhoBERT / module 2.
-    """
+    """Word-segment with underthesea and keep the underscores (needed by PhoBERT in module 2)."""
     text = normalize_text_field(text)
     if not text:
         return ""
@@ -315,9 +294,7 @@ def parse_publish_time(value: Any) -> Optional[str]:
 
 
 def parse_cleaned_keywords(value: Any) -> List[str]:
-    """
-    Chỉ dùng cleaned_keywords.
-    """
+    """Use only cleaned_keywords."""
     items = parse_list_like(value)
     normalized = []
     seen = set()
@@ -334,9 +311,7 @@ def parse_cleaned_keywords(value: Any) -> List[str]:
     return normalized
 
 
-# =========================
 # Data model
-# =========================
 @dataclass
 class ProcessedArticle:
     article_id: str
@@ -379,13 +354,9 @@ class ProcessedArticle:
         return asdict(self)
 
 
-# =========================
 # Preprocessor
-# =========================
 class Module1Preprocessor:
-    """
-    Module 1: preprocessing only.
-    """
+    """Module 1: preprocessing only."""
 
     def __init__(
         self,
@@ -438,8 +409,7 @@ class Module1Preprocessor:
         content_tokens = tokenize_vietnamese(content)
         full_text_tokens = tokenize_vietnamese(full_text)
 
-        # Chỉ full_text_pos được Module 2 sử dụng (trích noun phrase). Bỏ POS cho
-        # title/summary/content để tránh chạy pos_tag 4 lần -> nhanh ~4x.
+        # Module 2 only uses full_text_pos, so POS tagging is skipped for the other fields
         title_pos = []
         summary_pos = []
         content_pos = []
@@ -580,8 +550,7 @@ if __name__ == "__main__":
     no_pos = False
     include_summary_in_full_text = True
     DATA = os.environ.get("OKG_DATA_DIR", "./data")
-    # Khi chạy qua main.py, biến OKG_INPUT_CSV được set tự động = data_split/trainval.csv
-    # nên KHÔNG cần sửa path ở đây. Giá trị dưới chỉ là mặc định khi chạy module lẻ.
+    # main.py sets OKG_INPUT_CSV; the default below is only used when the module is run alone
     input_csv = os.environ.get("OKG_INPUT_CSV", "./data_split/trainval.csv")
     output_jsonl = os.path.join(DATA, "preprocessed_articles.jsonl")
     error_log_jsonl = os.path.join(DATA, "preprocess_errors.jsonl")

@@ -1,24 +1,19 @@
-# module6_ontology_learning.py
-"""
-Module 6: Ontology Learning từ dữ liệu
-Input : ./data/kg/entity_index.pkl  (output của Module 5)
-Output: ./data/ontology/ontology_v1.1.json   — cấu trúc lớp học được
-        ./data/ontology/cluster_report.txt   — báo cáo thủ công
-        ./data/ontology/cluster_matrix.npy   — UMAP coords (để visualize)
+"""Module 6: Ontology Learning
+Input : ./data/kg/entity_index.pkl           (output of module 5)
+Output: ./data/ontology/ontology_v1.1.json   learned class structure
+        ./data/ontology/cluster_report.txt   report for manual review
+        ./data/ontology/cluster_matrix.npy   UMAP coordinates
 
-Quy trình:
-  1. Load entity embeddings từ entity_index.pkl
-  2. Lọc entity có đủ dữ liệu (occurrence ≥ min_count)
-  3. UMAP: giảm 768 → 50 chiều (giữ cấu trúc cụm)
-  4. HDBSCAN: phát hiện số cụm tự nhiên (không cần chỉ định trước)
-  5. Phân tích từng cụm: label distribution + surface form đại diện
-  6. Đặt tên lớp tự động từ distribution + gợi ý cho review thủ công
-  7. Xuất ontology JSON + báo cáo
+Steps:
+  1. Load the entity embeddings
+  2. Keep the entities that occur at least min_count times
+  3. UMAP: 768 -> 50 dimensions
+  4. HDBSCAN: find the clusters (their number is not fixed in advance)
+  5. Describe each cluster: label distribution + representative surface forms
+  6. Suggest a class name for manual review
+  7. Write the ontology JSON and the report
 
-Ghi chú quan trọng:
-  - Module này KHÔNG thay đổi entity_embeddings trong Module 7
-  - Đầu ra là cấu trúc lớp để cập nhật Ontology (OWL) thủ công hoặc bán tự động
-  - Kết quả tốt nhất khi min_count ≥ 5 (lọc bỏ entity chỉ xuất hiện 1–2 lần)
+This module does not change the entity embeddings of module 7.
 
 Dependencies: pip install umap-learn hdbscan scikit-learn numpy
 """
@@ -34,7 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-# UMAP + HDBSCAN (optional — graceful fallback nếu chưa cài)
+# Optional: UMAP + HDBSCAN (weaker fallbacks are used without them)
 try:
     import umap
     HAS_UMAP = True
@@ -53,9 +48,6 @@ try:
 except ImportError:
     HAS_SKLEARN = False
 
-# ──────────────────────────────────────────────────────────
-# Logging
-# ──────────────────────────────────────────────────────────
 LOGGER = logging.getLogger("module6_ontology_learning")
 if not LOGGER.handlers:
     LOGGER.setLevel(logging.INFO)
@@ -65,10 +57,9 @@ if not LOGGER.handlers:
 
 
 def _loud_warn(title: str, *lines: str) -> None:
-    """In cảnh báo nhiều dòng, có khung, để KHÔNG bị lẫn vào log INFO.
+    """Print a framed multi-line warning that stands out in the INFO log.
 
-    Dùng khi module phải HẠ CẤP chất lượng (vd thiếu UMAP/HDBSCAN) — để người
-    chạy nhìn thấy ngay thay vì âm thầm cho ra kết quả kém tin cậy.
+    Used when a weaker method replaces a missing library.
     """
     bar = "!" * 72
     LOGGER.warning(bar)
@@ -77,9 +68,7 @@ def _loud_warn(title: str, *lines: str) -> None:
         LOGGER.warning("!! %s", ln)
     LOGGER.warning(bar)
 
-# ──────────────────────────────────────────────────────────
-# Ánh xạ NER label → tên lớp ontology ban đầu (seed)
-# ──────────────────────────────────────────────────────────
+# NER label -> initial ontology class
 SEED_CLASS_MAP = {
     "PER":   "Person",
     "ORG":   "Organization",
@@ -89,7 +78,7 @@ SEED_CLASS_MAP = {
     "MISC":  "Concept",
 }
 
-# Tên lớp cha dựa trên label chiếm đa số trong cụm
+# Parent class for the majority label of a cluster
 DOMINANT_LABEL_TO_PARENT = {
     "PER":   "Person",
     "ORG":   "Organization",
@@ -100,35 +89,31 @@ DOMINANT_LABEL_TO_PARENT = {
 }
 
 
-# ──────────────────────────────────────────────────────────
-# Dataclass đại diện một lớp học được
-# ──────────────────────────────────────────────────────────
+# A learned class
 @dataclass
 class LearnedClass:
     cluster_id:          int
-    suggested_name:      str          # tên gợi ý tự động
-    parent_class:        str          # lớp cha trong ontology
-    dominant_label:      str          # NER label chiếm đa số
+    suggested_name:      str  # suggested automatically
+    parent_class:        str  # parent class in the ontology
+    dominant_label:      str  # majority NER label
     label_distribution:  Dict[str, int]
     n_entities:          int
-    representative_surfaces: List[str]  # top-10 surface forms đại diện
-    centroid:            Optional[List[float]]  # centroid embedding (768 dim)
+    representative_surfaces: List[str]  # up to 10 representative surface forms
+    centroid:            Optional[List[float]]  # 768-d
     uri_source_distribution: Dict[str, int]
-    is_new_class:        bool         # True nếu không khớp lớp seed nào
-    confidence:          float        # mức độ thuần nhất của cụm (0-1)
+    is_new_class:        bool  # no initial class matches
+    confidence:          float  # purity of the cluster (0-1)
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
-        # Không serialize centroid vào JSON (quá lớn) — lưu riêng nếu cần
+        # The centroid is too large for the JSON file
         d["centroid"] = None
         return d
 
 
-# ──────────────────────────────────────────────────────────
-# Tiện ích
-# ──────────────────────────────────────────────────────────
+# Utilities
 def load_entity_index(path: str) -> Dict[str, Any]:
-    """Load entity_index.pkl từ Module 5."""
+    """Load entity_index.pkl from module 5."""
     with open(path, "rb") as f:
         return pickle.load(f)
 
@@ -137,12 +122,11 @@ def build_embedding_matrix(
     entity_data: Dict[str, Any],
     min_count: int = 3,
 ) -> Tuple[np.ndarray, List[str], List[Dict[str, Any]]]:
-    """
-    Lọc entity có embedding và occurrence ≥ min_count.
-    Trả về:
+    """Keep the entities that have an embedding and occur at least min_count times.
+    Returns:
       - matrix: (N_filtered, 768)
-      - uris:   list URI tương ứng
-      - infos:  list metadata tương ứng
+      - uris:   list of URIs
+      - infos:  list of metadata
     """
     uris, embeddings, infos = [], [], []
 
@@ -159,7 +143,6 @@ def build_embedding_matrix(
         emb_arr = np.array(emb, dtype=np.float32)
         if emb_arr.shape[0] != 768:
             continue
-        # L2 normalize
         norm = np.linalg.norm(emb_arr)
         if norm < 1e-9:
             continue
@@ -181,9 +164,9 @@ def reduce_with_umap(
     random_state: int = 42,
     strict: bool = False,
 ) -> np.ndarray:
-    """UMAP: 768 → n_components chiều. Fallback về PCA nếu UMAP chưa cài.
+    """Reduce 768 dimensions to n_components with UMAP, or with PCA if UMAP is not installed.
 
-    strict=True → báo lỗi thay vì hạ cấp âm thầm (để không cho ra kết quả kém).
+    strict=True raises an error instead of falling back.
     """
     if HAS_UMAP:
         LOGGER.info("Running UMAP: %s → %d dims", matrix.shape, n_components)
@@ -199,23 +182,23 @@ def reduce_with_umap(
 
     if strict:
         raise RuntimeError(
-            "UMAP chưa được cài nhưng đang ở chế độ STRICT. "
-            "Cài 'pip install umap-learn' hoặc bỏ OKG_ONTOLOGY_STRICT."
+            "UMAP is not installed and STRICT mode is on. "
+            "Run 'pip install umap-learn' or unset OKG_ONTOLOGY_STRICT."
         )
 
     if HAS_SKLEARN:
         _loud_warn(
-            "UMAP CHƯA CÀI — đang dùng PCA thay thế (chất lượng giảm).",
-            "PCA tuyến tính không giữ được cấu trúc cụm phi tuyến như UMAP.",
-            "Khắc phục: pip install umap-learn  rồi chạy lại module 6.",
+            "UMAP IS NOT INSTALLED: using PCA instead (lower quality).",
+            "PCA is linear and does not keep the non-linear cluster structure.",
+            "Fix: pip install umap-learn, then run module 6 again.",
         )
         pca = PCA(n_components=min(n_components, matrix.shape[1]),
                   random_state=random_state)
         return pca.fit_transform(matrix)
 
     _loud_warn(
-        "Cả UMAP lẫn scikit-learn đều KHÔNG có — dùng embedding gốc 768 chiều.",
-        "Clustering trên không gian gốc rất kém. Cài: pip install umap-learn scikit-learn",
+        "Neither UMAP nor scikit-learn is installed: using the original 768-d embeddings.",
+        "Clustering in that space is poor. Fix: pip install umap-learn scikit-learn",
     )
     return matrix
 
@@ -226,11 +209,10 @@ def cluster_with_hdbscan(
     min_samples: int = 5,
     strict: bool = False,
 ) -> np.ndarray:
-    """
-    HDBSCAN clustering. Trả về array nhãn (-1 = noise).
-    Fallback về K-Means nếu HDBSCAN chưa cài.
+    """Cluster with HDBSCAN, or with K-Means if HDBSCAN is not installed.
+    Returns an array of labels (-1 = noise).
 
-    strict=True → báo lỗi thay vì hạ cấp âm thầm sang KMeans.
+    strict=True raises an error instead of falling back.
     """
     if HAS_HDBSCAN:
         LOGGER.info("Running HDBSCAN on shape %s", reduced.shape)
@@ -248,8 +230,8 @@ def cluster_with_hdbscan(
 
     if strict:
         raise RuntimeError(
-            "HDBSCAN chưa được cài nhưng đang ở chế độ STRICT. "
-            "Cài 'pip install hdbscan' hoặc bỏ OKG_ONTOLOGY_STRICT."
+            "HDBSCAN is not installed and STRICT mode is on. "
+            "Run 'pip install hdbscan' or unset OKG_ONTOLOGY_STRICT."
         )
 
     if HAS_SKLEARN:
@@ -257,25 +239,20 @@ def cluster_with_hdbscan(
         k = min(20, reduced.shape[0] // 10)
         k = max(k, 2)
         _loud_warn(
-            f"HDBSCAN CHƯA CÀI — đang dùng KMeans(k={k}) thay thế (kết quả KHÔNG đáng tin).",
-            f"KMeans bị ép đúng {k} cụm bất kể cấu trúc thật, không có khái niệm nhiễu.",
-            "Số cụm 'tự nhiên' và cờ *NEW* sẽ là artifact, không phản ánh lớp ontology.",
-            "Khắc phục: pip install hdbscan  rồi chạy lại module 6.",
+            f"HDBSCAN IS NOT INSTALLED: using KMeans(k={k}) instead (results are NOT reliable).",
+            f"KMeans always returns {k} clusters, whatever the data, and has no notion of noise.",
+            "The number of clusters and the *NEW* flags do not reflect real ontology classes.",
+            "Fix: pip install hdbscan, then run module 6 again.",
         )
         km = KMeans(n_clusters=k, random_state=42, n_init=10)
         return km.fit_predict(reduced)
 
-    raise RuntimeError("Cần ít nhất hdbscan hoặc scikit-learn: pip install hdbscan scikit-learn")
+    raise RuntimeError("hdbscan or scikit-learn is required: pip install hdbscan scikit-learn")
 
 
-# ──────────────────────────────────────────────────────────
-# Phân tích từng cụm
-# ──────────────────────────────────────────────────────────
+# Cluster analysis
 def _cluster_confidence(label_dist: Dict[str, int]) -> float:
-    """
-    Đo độ thuần nhất: tỷ lệ nhãn chiếm đa số.
-    1.0 = tất cả entity có cùng label. 0.0 = hoàn toàn hỗn hợp.
-    """
+    """Purity of a cluster: share of the majority label (1.0 = all entities have the same label)."""
     total = sum(label_dist.values())
     if total == 0:
         return 0.0
@@ -287,16 +264,12 @@ def _suggest_class_name(
     top_surfaces: List[str],
     cluster_id: int,
 ) -> str:
-    """
-    Gợi ý tên lớp dựa trên nhãn và surface forms.
-    Tên được tạo tự động — cần review thủ công.
-    """
+    """Suggest a class name from the label and the surface forms; to be reviewed manually."""
     base = DOMINANT_LABEL_TO_PARENT.get(dominant_label, "NewsEntity")
 
-    # Phân tích pattern từ top surfaces
     surfaces_lower = [s.lower() for s in top_surfaces[:5]]
 
-    # Một số heuristic đơn giản
+    # Simple keyword rules
     patterns = {
         "GovernmentBody": ["bộ ", "sở ", "ủy ban", "ubnd", "chính phủ", "hội đồng"],
         "MediaOrganization": ["báo ", "đài ", "vnexpress", "vtv", "vov"],
@@ -319,7 +292,7 @@ def analyze_clusters(
     infos: List[Dict[str, Any]],
     original_embeddings: np.ndarray,
 ) -> List[LearnedClass]:
-    """Phân tích từng cụm HDBSCAN và tạo LearnedClass."""
+    """Describe each cluster as a LearnedClass."""
     cluster_ids = sorted(set(labels))
     learned_classes: List[LearnedClass] = []
 
@@ -336,18 +309,16 @@ def analyze_clusters(
         if n < 3:
             continue
 
-        # Label distribution
         label_dist: Dict[str, int] = Counter(
             info.get("label", "MISC") for info in cluster_infos
         )
         dominant_label = label_dist.most_common(1)[0][0]
 
-        # URI source distribution
         source_dist: Dict[str, int] = Counter(
             info.get("uri_source", "new") for info in cluster_infos
         )
 
-        # Surface forms đại diện (ưu tiên entity xuất hiện nhiều lần)
+        # Representative surface forms (most frequent entities first)
         surface_count: List[Tuple[str, int]] = []
         for info in cluster_infos:
             surfaces = info.get("surface_forms", [])
@@ -357,19 +328,16 @@ def analyze_clusters(
         surface_count.sort(key=lambda x: x[1], reverse=True)
         top_surfaces = [s for s, _ in surface_count[:10]]
 
-        # Centroid
         centroid = cluster_embs.mean(axis=0)
 
-        # Confidence
         conf = _cluster_confidence(label_dist)
 
-        # Tên gợi ý
         suggested_name = _suggest_class_name(dominant_label, top_surfaces, cid)
 
-        # Có phải lớp mới không (không khớp các lớp seed)?
+        # A mixed cluster may be a class that is missing from the ontology
         seed_names = set(SEED_CLASS_MAP.values())
         parent_class = DOMINANT_LABEL_TO_PARENT.get(dominant_label, "NewsEntity")
-        is_new = conf < 0.70  # cụm hỗn hợp nhiều label → có thể là lớp mới
+        is_new = conf < 0.70
 
         learned_classes.append(LearnedClass(
             cluster_id=int(cid),
@@ -385,14 +353,12 @@ def analyze_clusters(
             confidence=round(conf, 4),
         ))
 
-    # Sắp xếp: cụm lớn và thuần nhất lên trước
+    # Largest and purest clusters first
     learned_classes.sort(key=lambda x: (x.n_entities, x.confidence), reverse=True)
     return learned_classes
 
 
-# ──────────────────────────────────────────────────────────
-# Xuất báo cáo
-# ──────────────────────────────────────────────────────────
+# Report
 def write_cluster_report(
     learned_classes: List[LearnedClass],
     noise_count: int,
@@ -403,11 +369,11 @@ def write_cluster_report(
         "=" * 70,
         "ONTOLOGY LEARNING REPORT — MODULE 6",
         "=" * 70,
-        f"Tổng entity đưa vào clustering : {total_entities:,}",
-        f"Noise (không thuộc cụm nào)     : {noise_count:,}",
-        f"Số cụm phát hiện                : {len(learned_classes)}",
+        f"Entities clustered           : {total_entities:,}",
+        f"Noise (in no cluster)        : {noise_count:,}",
+        f"Clusters found               : {len(learned_classes)}",
         "",
-        "Ghi chú: 'suggested_name' chỉ là GỢI Ý — cần review thủ công!",
+        "Note: 'suggested_name' is only a SUGGESTION and needs manual review!",
         "=" * 70,
         "",
     ]
@@ -430,9 +396,7 @@ def write_cluster_report(
     LOGGER.info("Cluster report → %s", path)
 
 
-# ──────────────────────────────────────────────────────────
-# Main
-# ──────────────────────────────────────────────────────────
+# Module 6
 class Module6OntologyLearner:
 
     def __init__(
@@ -460,26 +424,26 @@ class Module6OntologyLearner:
         output_report_txt:  str,
         output_umap_npy:    str,
     ):
-        # ── 1. Load ────────────────────────────────────────
+        # 1. Load
         LOGGER.info("Loading entity index from %s", entity_index_pkl)
         entity_data = load_entity_index(entity_index_pkl)
         LOGGER.info("Total entries in index: %d", len(entity_data))
 
-        # ── 2. Build embedding matrix ─────────────────────
+        # 2. Embedding matrix
         matrix, uris, infos = build_embedding_matrix(
             entity_data, min_count=self.min_entity_count
         )
         if matrix.shape[0] < 10:
             LOGGER.error(
-                "Chỉ có %d entity đủ tiêu chuẩn — không đủ để cluster. "
-                "Giảm min_entity_count hoặc kiểm tra entity_index.pkl.",
+                "Only %d entities qualify, too few to cluster. "
+                "Lower min_entity_count or check entity_index.pkl.",
                 matrix.shape[0],
             )
             return
-        LOGGER.info("Embedding matrix: %s (sau khi lọc min_count=%d)",
+        LOGGER.info("Embedding matrix: %s (after filtering with min_count=%d)",
                     matrix.shape, self.min_entity_count)
 
-        # ── 3. UMAP ────────────────────────────────────────
+        # 3. UMAP
         reduced = reduce_with_umap(
             matrix,
             n_components=self.umap_components,
@@ -488,12 +452,11 @@ class Module6OntologyLearner:
             strict=self.strict,
         )
 
-        # Tạo thư mục trước khi lưu (np.save không tự tạo)
         Path(output_umap_npy).parent.mkdir(parents=True, exist_ok=True)
         np.save(output_umap_npy, reduced)
         LOGGER.info("UMAP coords saved → %s", output_umap_npy)
 
-        # ── 4. HDBSCAN ─────────────────────────────────────
+        # 4. HDBSCAN
         labels = cluster_with_hdbscan(
             reduced,
             min_cluster_size=self.hdbscan_min_size,
@@ -502,11 +465,11 @@ class Module6OntologyLearner:
         )
         noise_count = int((labels == -1).sum())
 
-        # ── 5. Phân tích cụm ──────────────────────────────
+        # 5. Cluster analysis
         learned_classes = analyze_clusters(labels, uris, infos, matrix)
         LOGGER.info("Analyzed %d clusters", len(learned_classes))
 
-        # ── 6. Xuất JSON ──────────────────────────────────
+        # 6. JSON
         output = {
             "version": "v1.1",
             "source": "module6_hdbscan",
@@ -528,7 +491,7 @@ class Module6OntologyLearner:
         )
         LOGGER.info("Ontology JSON → %s", output_ontology_json)
 
-        # ── 7. Báo cáo ────────────────────────────────────
+        # 7. Report
         write_cluster_report(
             learned_classes, noise_count, int(matrix.shape[0]),
             output_report_txt,
@@ -546,7 +509,7 @@ class Module6OntologyLearner:
         print("MODULE 6 SUMMARY")
         print("=" * 55)
         print(f"  Total entities clustered  : {total:,}")
-        print(f"  Noise (không vào cụm nào) : {noise_count:,}")
+        print(f"  Noise (in no cluster)     : {noise_count:,}")
         print(f"  Clusters found            : {len(learned_classes)}")
         new_classes = [lc for lc in learned_classes if lc.is_new_class]
         print(f"  Potential new classes     : {len(new_classes)}")
@@ -558,13 +521,10 @@ class Module6OntologyLearner:
                   f"n={lc.n_entities:,}  conf={lc.confidence:.2%}{flag}")
         print("=" * 55)
         print()
-        print("ACTION REQUIRED: Đọc cluster_report.txt và review các lớp được gợi ý,")
-        print("đặc biệt các lớp có nhãn *NEW* — đây là lớp tiềm năng cần thêm vào ontology.")
+        print("ACTION REQUIRED: read cluster_report.txt and review the suggested classes,")
+        print("especially those marked *NEW*, which may have to be added to the ontology.")
 
 
-# ──────────────────────────────────────────────────────────
-# MAIN
-# ──────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import os
 
@@ -572,7 +532,7 @@ if __name__ == "__main__":
         try:
             return int(os.environ.get(key, default))
         except (TypeError, ValueError):
-            LOGGER.warning("ENV %s không phải số — dùng mặc định %d", key, default)
+            LOGGER.warning("Environment variable %s is not a number; using the default %d", key, default)
             return default
 
     def _bool_env(key: str, default: bool = False) -> bool:
@@ -581,11 +541,11 @@ if __name__ == "__main__":
 
     DATA = os.environ.get("OKG_DATA_DIR", "./data")
 
-    # Tham số có thể chỉnh qua biến môi trường (không phải sửa code mỗi lần):
-    #   OKG_MIN_ENTITY_COUNT  (mặc định 5)  — lọc entity xuất hiện ít lần
+    # Settings that can be changed with environment variables:
+    #   OKG_MIN_ENTITY_COUNT  (default 5): drop entities that occur less often
     #   OKG_UMAP_COMPONENTS / OKG_UMAP_NEIGHBORS
     #   OKG_HDBSCAN_MIN_SIZE / OKG_HDBSCAN_MIN_SAMP
-    #   OKG_ONTOLOGY_STRICT=1 — báo lỗi nếu thiếu UMAP/HDBSCAN thay vì hạ cấp
+    #   OKG_ONTOLOGY_STRICT=1: raise an error if UMAP or HDBSCAN is missing
     learner = Module6OntologyLearner(
         min_entity_count=_int_env("OKG_MIN_ENTITY_COUNT", 5),
         umap_components=_int_env("OKG_UMAP_COMPONENTS", 50),

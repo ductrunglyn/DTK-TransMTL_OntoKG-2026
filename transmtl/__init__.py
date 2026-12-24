@@ -1,16 +1,14 @@
-# transmtl/ — gói model + huấn luyện + dữ liệu + tích hợp OntoKG
-"""
-Package TransMTL: kiến trúc model đa nhiệm (tóm tắt + từ khóa) và toàn bộ
-thành phần huấn luyện/đánh giá/tích hợp đồ thị tri thức.
+"""TransMTL: multi-task model (summarisation + keyphrase extraction) with training,
+evaluation and knowledge-graph integration.
 
-Module:
-  model        — TransformerMTL (Encoder/Decoder, MMoE, Copy, CRF, fusion OntoKG)
-  train        — train_model(), train_one_epoch(), validate()
-  tester       — run_test() đánh giá ROUGE + keyphrase
-  data         — MultiTaskDataset, get_loaders()
-  preprocessing— FastText embedding, BPE, BIOES, ids<->text
-  losses       — hàm mất mát + tiện ích huấn luyện
-  evaluation   — chỉ số keyphrase / ROUGE
-  fusion       — GraphEncoder (R-GCN+GATv2) + GatedFusion
-  bridge       — OntoKGBridge: truy vấn đồ thị theo article_id
+Modules:
+  model         - TransformerMTL (encoder/decoder, MMoE, copy mechanism, CRF, OntoKG fusion)
+  train         - train_model(), train_one_epoch(), validate()
+  tester        - run_test(): ROUGE and keyphrase scores
+  data          - MultiTaskDataset, data loaders
+  preprocessing - fastText embeddings, BPE tokenizer, BIOES labels, ids <-> text
+  losses        - loss functions and training helpers
+  evaluation    - keyphrase and ROUGE metrics
+  fusion        - GraphEncoder (R-GCN + GATv2) and gated fusion
+  bridge        - OntoKGBridge: article_id -> subgraph
 """

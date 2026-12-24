@@ -1,25 +1,19 @@
-# main.py
-"""
-==========================================================================
- PIPELINE END-TO-END: TransMTL + OntoKG  —  CHẠY TẤT CẢ BẰNG 1 LỆNH
-==========================================================================
-Toàn bộ cấu hình (đường dẫn dữ liệu, bật/tắt OntoKG) nằm ở
-`pipeline_config.py`; hyperparameter model nằm ở `conf.py`. Sửa 2 file đó
-là đủ, KHÔNG cần chỉnh path trong từng module nữa.
+"""End-to-end pipeline: TransMTL + OntoKG.
 
-4 giai đoạn:
-  [A] split  : CSV gốc          -> data_split/{train,val,test,trainval}.csv
-  [B] ontokg : module 1-7       -> data/kge/entity_embeddings.pt
-  [C] train  : TransMTL trên trainval (truy vấn đồ thị qua module 9 nếu bật KG)
-  [D] test   : đánh giá ROUGE / keyphrase trên tập held-out
+Paths and the OntoKG switch are in pipeline_config.py, model hyper-parameters in conf.py.
 
-Cách dùng:
-  python main.py                       # chạy hết theo pipeline_config.py
-  python main.py --use-ontokg          # bật OntoKG cho lần chạy này
-  python main.py --no-ontokg           # ép baseline cho lần chạy này
-  python main.py --stage train         # chỉ 1 giai đoạn: split|ontokg|train|test
-  python main.py --skip-existing       # bỏ qua bước đã có output (resume)
-==========================================================================
+Stages:
+  [A] split  : raw CSV -> data_split/{train,val,test,trainval}.csv
+  [B] ontokg : modules 1-7 -> data/kge/entity_embeddings.pt
+  [C] train  : train TransMTL (with the knowledge graph if OntoKG is on)
+  [D] test   : ROUGE and keyphrase scores on the held-out test set
+
+Usage:
+  python main.py                       # all stages, settings from pipeline_config.py
+  python main.py --use-ontokg          # turn OntoKG on for this run
+  python main.py --no-ontokg           # baseline for this run
+  python main.py --stage train         # one stage: split | ontokg | train | test
+  python main.py --skip-existing       # skip steps whose output already exists
 """
 import os
 import sys
@@ -33,15 +27,11 @@ import pipeline_config as P
 from split_dataset import split_dataset
 
 
-# ──────────────────────────────────────────────────────────
-# Tạo "args" mặc định từ pipeline_config (tiện tái sử dụng từ script khác)
-# ──────────────────────────────────────────────────────────
+# Default arguments, taken from pipeline_config
 def make_args(stage="all", use_ontokg=None, skip_existing=False,
               data_csv=None, pretrained_vec=None, save_path=None,
               cfg_module=None):
-    """Tạo 'args' từ một module config. Mặc định dùng pipeline_config; có thể
-    truyền config khác qua cfg_module — config đó đi xuyên suốt mọi giai đoạn
-    qua args.P."""
+    """Build 'args' from a config module (default: pipeline_config), kept in args.P for all stages."""
     Pc = cfg_module or P
     if use_ontokg is None:
         use_ontokg = Pc.USE_ONTOKG
@@ -56,41 +46,35 @@ def make_args(stage="all", use_ontokg=None, skip_existing=False,
     )
 
 
-# ──────────────────────────────────────────────────────────
-# Tiện ích chạy 1 module python con (Module 1-7) qua subprocess
-# ──────────────────────────────────────────────────────────
+# Run one OntoKG module as a subprocess
 def run_module(script: str, env: dict, output_path: str = None, skip_existing: bool = False):
     if skip_existing and output_path and os.path.exists(output_path):
-        print(f"--- Bỏ qua {script} (đã có {output_path})")
+        print(f"--- Skipping {script} ({output_path} exists)")
         return
-    print(f"\n>>> Chạy {script} ...")
+    print(f"\n>>> Running {script} ...")
     t0 = time.time()
     result = subprocess.run([sys.executable, script], env=env)
     if result.returncode != 0:
-        print(f"!!! {script} LỖI (returncode={result.returncode}). Dừng pipeline.")
+        print(f"!!! {script} FAILED (returncode={result.returncode}). Pipeline stopped.")
         sys.exit(result.returncode)
-    print(f"<<< {script} xong sau {time.time() - t0:.1f}s")
+    print(f"<<< {script} finished in {time.time() - t0:.1f}s")
 
 
-# ──────────────────────────────────────────────────────────
-# [A] Chia dữ liệu
-# ──────────────────────────────────────────────────────────
+# [A] Split the data
 def stage_split(args):
-    print("\n" + "=" * 64 + "\n[A] CHIA DỮ LIỆU TRAIN/VAL/TEST\n" + "=" * 64)
+    print("\n" + "=" * 64 + "\n[A] SPLIT THE DATA INTO TRAIN/VAL/TEST\n" + "=" * 64)
     if args.skip_existing and os.path.exists(args.P.TRAINVAL_CSV):
-        print(f"--- Bỏ qua split (đã có {args.P.TRAINVAL_CSV})")
+        print(f"--- Skipping split ({args.P.TRAINVAL_CSV} exists)")
         return
     split_dataset(args.data_csv, args.P.SPLIT_DIR,
                   val_ratio=args.P.VAL_RATIO, test_ratio=args.P.TEST_RATIO, seed=args.P.SEED)
 
 
-# ──────────────────────────────────────────────────────────
-# [B] Xây OntoKG (Module 1-7) trên trainval
-# ──────────────────────────────────────────────────────────
+# [B] Build OntoKG (modules 1-7) on trainval
 def stage_ontokg(args):
-    print("\n" + "=" * 64 + "\n[B] XÂY ONTOKG (Module 1-7) trên trainval\n" + "=" * 64)
+    print("\n" + "=" * 64 + "\n[B] BUILD ONTOKG (modules 1-7) on trainval\n" + "=" * 64)
     if not os.path.exists(args.P.TRAINVAL_CSV):
-        print(f"!!! Chưa có {args.P.TRAINVAL_CSV}. Hãy chạy stage split trước.")
+        print(f"!!! {args.P.TRAINVAL_CSV} not found. Run --stage split first.")
         sys.exit(1)
 
     env = args.P.ontokg_env()
@@ -100,9 +84,7 @@ def stage_ontokg(args):
                    skip_existing=args.skip_existing)
 
 
-# ──────────────────────────────────────────────────────────
-# Gom các tham số OntoKG truyền cho train/test
-# ──────────────────────────────────────────────────────────
+# OntoKG arguments shared by train and test
 def _ontokg_kwargs(args):
     if not args.use_ontokg:
         return dict(use_ontokg=False, entity_emb_path=None, entity_idx_path=None)
@@ -113,22 +95,17 @@ def _ontokg_kwargs(args):
     )
 
 
-# ──────────────────────────────────────────────────────────
-# [C] Train TransMTL
-# ──────────────────────────────────────────────────────────
+# [C] Train
 def stage_train(args):
     tag = "(+OntoKG)" if args.use_ontokg else "(baseline)"
     print("\n" + "=" * 64 + f"\n[C] TRAIN TransMTL {tag}\n" + "=" * 64)
     from transmtl.train import train_model
 
-    # Pre-split: chia dữ liệu MỘT LẦN -> train.csv/val.csv riêng, vocab cố định
-    # trên trainval.csv. KHÔNG re-split trong get_loaders.
     presplit_kwargs = dict(
         train_csv=getattr(args.P, "TRAIN_CSV", None),
         val_csv=getattr(args.P, "VAL_DATA_CSV", getattr(args.P, "VAL_CSV", None)),
         tokenizer_csv=getattr(args.P, "TOKENIZER_CSV", getattr(args.P, "TRAINVAL_CSV", None)),
     )
-    # --epochs override (vd stage-B fine-tune ngắn); mặc định theo conf.
     _epochs = getattr(args, "epochs_override", None) or cfg.NUM_EPOCHS
     train_model(
         args.P.TRAIN_DATA_CSV, args.save_path, cfg.PAD_IDX, cfg.LABEL_SMOOTHING,
@@ -142,22 +119,20 @@ def stage_train(args):
         cfg.DEVICE, cfg.SIZE_VOCAB,
         **_ontokg_kwargs(args),
         **presplit_kwargs,
-        # Stage-B: nạp backbone từ checkpoint, ĐÓNG BĂNG, chỉ train nhánh key.
+        # Second stage: load the backbone, freeze it, train only the keyphrase branch
         finetune_key_from=getattr(args, "finetune_from", None),
-        # Chỉ lưu sumbest cho TransMTL+OntoKG; baseline không cần (đỡ tốn I/O).
+        # The baseline does not need the best-ROUGE checkpoint
         save_sumbest=(not getattr(args, "no_save_sumbest", False)) and args.use_ontokg,
     )
 
 
-# ──────────────────────────────────────────────────────────
-# [D] Test offline (batch)
-# ──────────────────────────────────────────────────────────
+# [D] Test
 def stage_test(args):
     print("\n" + "=" * 64 + "\n[D] TEST OFFLINE (batch)\n" + "=" * 64)
     from transmtl.tester import run_test
 
     if not os.path.exists(args.save_path):
-        print(f"!!! Chưa có checkpoint {args.save_path}. Hãy train trước.")
+        print(f"!!! Checkpoint {args.save_path} not found. Train first.")
         sys.exit(1)
 
     run_test(
@@ -169,60 +144,54 @@ def stage_test(args):
         cfg.MMOE_RESIDUAL_SCALE, cfg.IGNORE_INDEX, cfg.DEVICE, cfg.USE_MMOE,
         cfg.SIZE_VOCAB,
         **_ontokg_kwargs(args),
-        # Pre-split: đánh giá trên TOÀN BỘ test.csv, vocab cố định trên trainval.
         tokenizer_csv=getattr(args.P, "TOKENIZER_CSV", getattr(args.P, "TRAINVAL_CSV", None)),
-        # Kịch bản đánh giá OntoKG: offline (KG chỉ đọc) | online (KG cập nhật động) | static.
         test_mode=getattr(args, "test_mode", None) or getattr(args.P, "TEST_MODE", "offline"),
         okg_data_dir=getattr(args.P, "DATA_DIR", None),
         okg_device=getattr(args.P, "OKG_DEVICE", cfg.DEVICE),
-        # Decode config: chỉnh được từ CLI (dùng CÙNG giá trị cho mọi model
-        # khi so sánh — ROUGE-L nhạy với len_penalty).
+        # Use the same decoding settings for all models that are compared
         beam_size=getattr(args, "beam_size", 3),
         len_penalty=getattr(args, "len_penalty", 0.6),
         dump_preds_path=getattr(args, "dump_preds", None),
     )
 
 
-# ──────────────────────────────────────────────────────────
-# MAIN
-# ──────────────────────────────────────────────────────────
+# Command line
 def main():
-    ap = argparse.ArgumentParser(description="TransMTL + OntoKG pipeline (1 lệnh)")
+    ap = argparse.ArgumentParser(description="TransMTL + OntoKG pipeline (one command)")
     ap.add_argument("--stage", default="all",
                     choices=["all", "split", "ontokg", "train", "test"])
     ap.add_argument("--data-csv", dest="data_csv", default=P.RAW_DATA_CSV)
     ap.add_argument("--pretrained-vec", dest="pretrained_vec", default=P.PRETRAINED_VEC)
     ap.add_argument("--save-path", dest="save_path", default=P.SAVE_PATH)
     ap.add_argument("--skip-existing", dest="skip_existing", action="store_true",
-                    help="Bỏ qua bước đã có output (resume).")
+                    help="Skip steps whose output already exists.")
     ap.add_argument("--test-mode", dest="test_mode", default=None,
                     choices=["offline", "online", "static"],
-                    help="Kịch bản đánh giá OntoKG: offline (KG chỉ đọc) | "
-                         "online (KG cập nhật động từ văn bản test) | static (theo article_id). "
-                         "Mặc định lấy TEST_MODE trong pipeline_config.")
+                    help="How the graph is used at test time: offline (read-only) | "
+                         "online (updated from the test article) | static (by article_id). "
+                         "Default: TEST_MODE in pipeline_config.")
     ap.add_argument("--no-save-sumbest", dest="no_save_sumbest", action="store_true",
-                    help="Không lưu checkpoint *_sumbest.pt lúc train (tiết kiệm thời gian). "
-                         "Mặc định chỉ lưu sumbest cho TransMTL+OntoKG, không lưu cho baseline.")
+                    help="Do not save the *_sumbest.pt checkpoint. "
+                         "By default it is saved for TransMTL+OntoKG only.")
     ap.add_argument("--dump-preds", dest="dump_preds", default=None,
-                    help="Ghi dự đoán từng mẫu (keyphrase + ROUGE) ra file .pkl để "
-                         "kiểm định bootstrap. Vd: ./Results_Score/preds_ph8.pkl")
+                    help="Write per-article predictions (keyphrases + ROUGE) to a .pkl file for "
+                         "the bootstrap test, e.g. ./Results_Score/preds_full.pkl")
     ap.add_argument("--beam-size", dest="beam_size", type=int, default=3,
-                    help="Beam size khi test (mặc định 3).")
+                    help="Beam size at test time (default 3).")
     ap.add_argument("--len-penalty", dest="len_penalty", type=float, default=0.6,
-                    help="Length penalty beam search khi test (mặc định 0.6; "
-                         "tăng 0.8-1.0 thường kéo ROUGE-L lên vì chuỗi sinh dài hơn).")
+                    help="Beam-search length penalty at test time (default 0.6; "
+                         "higher values give longer summaries).")
     ap.add_argument("--finetune-from", dest="finetune_from", default=None,
-                    help="Stage-B: nạp backbone từ checkpoint này, đóng băng, "
-                         "chỉ train nhánh key (final_key_proj + CRF + GraphEncoder "
-                         "+ GatedFusion). Summary giữ nguyên chất lượng checkpoint gốc.")
+                    help="Load the backbone from this checkpoint, freeze it and "
+                         "train only the keyphrase branch (final_key_proj + CRF + GraphEncoder "
+                         "+ GatedFusion). The summary branch is unchanged.")
     ap.add_argument("--epochs", dest="epochs_override", type=int, default=None,
-                    help="Ghi đè NUM_EPOCHS trong conf (vd stage-B chỉ cần 20-30 epoch).")
-    # OntoKG: mặc định lấy từ pipeline_config.USE_ONTOKG, cho phép override.
+                    help="Override NUM_EPOCHS in conf.py.")
     ap.add_argument("--use-ontokg", dest="use_ontokg", action="store_true", default=None)
     ap.add_argument("--no-ontokg", dest="use_ontokg", action="store_false")
-    ap.set_defaults(use_ontokg=None)   # None => lấy từ pipeline_config.USE_ONTOKG
+    ap.set_defaults(use_ontokg=None)  # None: use pipeline_config.USE_ONTOKG
     args = ap.parse_args()
-    args.P = P   # main.py luôn dùng pipeline_config mặc định
+    args.P = P
 
     if args.use_ontokg is None:
         args.use_ontokg = P.USE_ONTOKG
@@ -230,7 +199,7 @@ def main():
     P.ensure_dirs()
     os.makedirs(os.path.dirname(args.save_path) or ".", exist_ok=True)
 
-    print(f"OntoKG: {'BẬT' if args.use_ontokg else 'TẮT (baseline)'} | "
+    print(f"OntoKG: {'ON' if args.use_ontokg else 'OFF (baseline)'} | "
           f"stage={args.stage} | save={args.save_path}")
 
     t_start = time.time()
@@ -239,13 +208,13 @@ def main():
     if args.stage in ("all", "ontokg") and args.use_ontokg:
         stage_ontokg(args)
     elif args.stage == "ontokg" and not args.use_ontokg:
-        print("(stage=ontokg nhưng OntoKG đang TẮT — bỏ qua. Dùng --use-ontokg để bật.)")
+        print("(stage=ontokg skipped because OntoKG is OFF. Use --use-ontokg to turn it on.)")
     if args.stage in ("all", "train"):
         stage_train(args)
     if args.stage in ("all", "test"):
         stage_test(args)
 
-    print("\n" + "=" * 64 + f"\nPIPELINE HOÀN TẤT sau {time.time() - t_start:.1f}s\n" + "=" * 64)
+    print("\n" + "=" * 64 + f"\nPIPELINE FINISHED in {time.time() - t_start:.1f}s\n" + "=" * 64)
 
 
 if __name__ == "__main__":

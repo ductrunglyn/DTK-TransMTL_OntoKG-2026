@@ -1,4 +1,3 @@
-# evaluation.py
 import numpy as np
 from typing import List
 from rouge_score import rouge_scorer
@@ -51,7 +50,7 @@ def token_labels_to_keyphrases(decoded_seq: List[int], token_words: List[str]):
             cur = []
             i = j+1
             continue
-        # O or I/E unexpected handling
+        # Unexpected O or I/E tag
         i += 1
     kws = [normalize_phrase(k) for k in kws if k.strip()]
     return unique_preserve_order(kws)

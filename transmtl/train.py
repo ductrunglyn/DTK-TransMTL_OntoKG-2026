@@ -1,4 +1,3 @@
-# train_v2.py  (đã tích hợp OntoKG + bỏ synonym)
 import math
 import time
 import logging
@@ -11,7 +10,7 @@ from .data import get_loaders, get_loaders_presplit
 from .model import TransformerMTL
 from .preprocessing import load_fasttext_bin_embeddings, seed_everything, convert_tags_to_keyphrases
 from .evaluation import evaluate_keyphrase_lists
-from .bridge import OntoKGBridge   # NEW: cầu nối OntoKG
+from .bridge import OntoKGBridge
 from .losses import (
     compute_summary_loss_from_logits,
     compute_summary_loss_from_logprobs,
@@ -24,12 +23,11 @@ from .losses import (
 )
 logger = logging.getLogger("train_v2")
 logger.setLevel(logging.INFO)
-# ============================================================
-#  Tee logger: nhân đôi stdout ra file log training
-# ============================================================
+# Copy stdout to the training log
 class _TeeLogger:
-    """Mọi print() vừa hiện ra màn hình vừa ghi vào file log.
-    Bỏ các chuỗi chứa '\r' (progress-bar tự ghi đè) để file gọn."""
+    """Send every print() to both the screen and the log file.
+    Progress bars (text with a carriage return) are not written to the file.
+    """
     def __init__(self, stream, fpath):
         self._s = stream
         self._f = open(fpath, "a", buffering=1, encoding="utf-8")
@@ -42,16 +40,12 @@ class _TeeLogger:
         self._f.flush()
     def __getattr__(self, name):
         return getattr(self._s, name)
-# ============================================================
-#  Cấu hình weight floor
-# ============================================================
+# Lower bound of the summary loss weight
 MIN_SUM_WEIGHT  = 0.25
 SUM_LOGIT_FLOOR = math.log(MIN_SUM_WEIGHT / (1.0 - MIN_SUM_WEIGHT))   # ≈ -1.099
 def _param_count(params):
     return sum(p.numel() for p in params if p is not None)
-# ============================================================
-#  Decode ids → text dùng tokenizer.decode() (BPE-aware)
-# ============================================================
+# Decode ids to text with tokenizer.decode() (BPE-aware)
 def _decode_ids_to_text(ids, tokenizer, idx2word, pad_idx, cls_idx, sep_idx):
     filtered = [
         int(i) for i in ids
@@ -68,9 +62,7 @@ def _decode_ids_to_text(ids, tokenizer, idx2word, pad_idx, cls_idx, sep_idx):
         except Exception:
             pass
     return " ".join(idx2word[i] for i in filtered).strip()
-# ============================================================
-#  Chọn loss function phù hợp với output của model
-# ============================================================
+# Summary loss that matches the model output
 def _compute_summary_loss(out, tgt_sum, pad_idx, ignore_index, label_smoothing, device):
     log_probs = out.get("summary_log_probs")
     logits    = out.get("summary_logits")
@@ -83,9 +75,7 @@ def _compute_summary_loss(out, tgt_sum, pad_idx, ignore_index, label_smoothing, 
         gold    = tgt_sum[:, 1: 1 + pred_lg.size(1)].to(pred_lg.device)
         return compute_summary_loss_from_logits(pred_lg, gold, pad_idx, ignore_index, label_smoothing)
     return torch.tensor(0.0, device=device)
-# ============================================================
-#  Unpack batch (hỗ trợ 8-tuple có article_ids)
-# ============================================================
+# Unpack a batch (8-tuple that includes article_ids)
 def _unpack_batch(batch):
     if len(batch) == 8:
         src, tgt_sum, attn, labels, raw_texts, token_maps, word_texts, article_ids = batch
@@ -96,9 +86,6 @@ def _unpack_batch(batch):
         src, tgt_sum, attn, labels = batch[:4]
         raw_texts = token_maps = word_texts = article_ids = None
     return src, tgt_sum, attn, labels, raw_texts, token_maps, word_texts, article_ids
-# ============================================================
-#  train_one_epoch
-# ============================================================
 def train_one_epoch(
     model, train_loader, optimizer_model, optimizer_w, device,
     pad_idx, ignore_index, label_smoothing, entropy_lambda, clip_norm,
@@ -109,7 +96,7 @@ def train_one_epoch(
     avg_key=1.0,
     weight_softmax_temp=1.0,
     use_pcgrad=True,
-    bridge=None,                 # NEW: OntoKGBridge (None = baseline)
+    bridge=None,  # OntoKGBridge; None = baseline
 ):
     model.train()
     sum_batch_loss = 0.0
@@ -123,11 +110,11 @@ def train_one_epoch(
         labels  = labels.to(device)
         tgt_sum = ensure_decoder_sos(tgt_sum, model, device)
 
-        # NEW: tạo kg_batch từ OntoKG (None nếu tắt hoặc không có article_ids)
+        # None when OntoKG is off
         kg_batch = bridge.build_kg_batch(article_ids) if (bridge is not None and article_ids is not None) else None
 
         out     = model(inp=src, tar=tgt_sum, labels=labels, task="both", training=True, kg_batch=kg_batch)
-        # tự động chọn CE hoặc NLL tuỳ copy mechanism
+        # NLL with the copy mechanism, cross-entropy otherwise
         L_sum       = _compute_summary_loss(out, tgt_sum, pad_idx, ignore_index, label_smoothing, device)
         L_key       = compute_key_loss_from_raw(out.get("key_nll", None), device)
         ent_contrib = compute_entropy_regularizer(out.get("mmoe_gate_probs"), entropy_lambda)
@@ -150,11 +137,8 @@ def train_one_epoch(
             task_grads = [grads_sum, grads_key]
             T          = len(task_grads)
             for i in range(T):
-                # NEW (ph7): PCGrad BẤT ĐỐI XỨNG — KHÔNG chiếu gradient summary
-                # (task 0); chỉ gradient key bị chiếu khi xung đột. Bằng chứng
-                # ph6: cả sumbest (R1 0.5044) vẫn < baseline (0.5276) dù đã
-                # detach + rescue → phần kéo lùi còn lại là phép chiếu đối xứng
-                # làm lệch hướng cập nhật summary mỗi batch xung đột.
+                # Asymmetric PCGrad: when the two gradients conflict, only the keyphrase gradient is
+                # projected. Projecting the summary gradient as well lowered ROUGE.
                 if i == 0:
                     continue
                 gi = task_grads[i]
@@ -217,13 +201,10 @@ def train_one_epoch(
         sum_batch_loss += recorded_loss * src.size(0)
         n_examples     += src.size(0)
     return sum_batch_loss / n_examples if n_examples > 0 else 0.0, avg_sum, avg_key
-# ============================================================
-#  validate
-# ============================================================
 def validate(
     model, val_loader, device, pad_idx, ignore_index, label_smoothing,
-    idx2word, tokenizer=None, use_fallback_mapper=False, bridge=None,   # NEW: bridge
-    rouge_max_samples=2500,   # NEW (tốc độ): số mẫu tối đa greedy-decode tính ROUGE
+    idx2word, tokenizer=None, use_fallback_mapper=False, bridge=None,
+    rouge_max_samples=2500,  # number of samples decoded to compute ROUGE
 ):
     model.eval()
     val_sum_loss  = 0.0
@@ -247,19 +228,16 @@ def validate(
             labels  = labels.to(device)
             tgt_sum_sos = ensure_decoder_sos(tgt_sum, model, device)
 
-            # NEW: kg_batch cho validation
             kg_batch = bridge.build_kg_batch(article_ids) if (bridge is not None and article_ids is not None) else None
 
-            # Forward teacher-forced → chỉ để tính LOSS
+            # Teacher-forced pass, used only for the loss
             out = model(inp=src, tar=tgt_sum_sos, labels=labels, task="both", training=False, kg_batch=kg_batch)
             loss_s = _compute_summary_loss(out, tgt_sum_sos, pad_idx, ignore_index, label_smoothing, device)
             key_nll = out.get("key_nll", torch.tensor(0.0, device=device))
             loss_k  = key_nll if isinstance(key_nll, torch.Tensor) else torch.tensor(float(key_nll), device=device)
-            # Auto-regressive greedy generation để tính ROUGE (truyền kg_batch).
-            # NEW (tốc độ): decode là phần đắt nhất của validate — chỉ decode
-            # rouge_max_samples mẫu ĐẦU (val loader không shuffle nên tập con
-            # cố định qua các epoch, so sánh được). Loss + keyphrase vẫn tính
-            # trên TOÀN BỘ tập val.
+            # Greedy generation for ROUGE is the slowest part of validation, so only the first
+            # rouge_max_samples are decoded (the loader is not shuffled: same subset every epoch).
+            # Loss and keyphrase F1 use the whole validation set.
             if n_rouge_done < rouge_max_samples:
                 gen_ids_list = model.greedy_decode_batch(src, max_len=model.max_len_out, kg_batch=kg_batch)
                 n_rouge_done += src.size(0)
@@ -326,9 +304,6 @@ def validate(
         "all_pred_kws": all_pred_kws,
         "all_gold_kws": all_gold_kws,
     }
-# ============================================================
-#  train_model
-# ============================================================
 def train_model(
     data_path, save_score_path, pad_idx, label_smoothing, pretrained_vec_path,
     num_layers, d_model, num_heads, dff, len_in, len_out, dropout, freeze_embeddings,
@@ -336,26 +311,23 @@ def train_model(
     mmoe_use_residual, mmoe_gate_temperature, mmoe_residual_scale, lr, weight_decay,
     num_epochs, warmup_mmoe, entropy_lambda, clip_norm, ignore_index,
     num_workers, batch_size, use_mmoe, device, size_vocab,
-    # ── OntoKG params (đã bỏ use_synonym, synonym_path) ──
+    # OntoKG
     use_ontokg=False, entity_emb_path=None, entity_idx_path=None,
-    # ── Pre-split (chia dữ liệu MỘT LẦN): nếu truyền train_csv thì dùng
-    #    train.csv/val.csv riêng + vocab cố định trên tokenizer_csv, KHÔNG re-split.
+    # Pre-split data: separate train/val files, vocabulary built on tokenizer_csv
     train_csv=None, val_csv=None, tokenizer_csv=None, finetune_key_from=None,
-    save_sumbest=True,   # NEW: lưu checkpoint ROUGE1-tốt-nhất (tốn thời gian; tắt cho baseline)
+    save_sumbest=True,  # also save the checkpoint with the best ROUGE-1
 ):
     import os as _os
     import sys as _sys
-    # NEW: ghi toàn bộ log training ra file cạnh checkpoint (append qua các lần chạy)
+    # Training log next to the checkpoint (appended across runs)
     _log_path = _os.path.splitext(save_score_path)[0] + "_train.log"
     if not isinstance(_sys.stdout, _TeeLogger):
         _sys.stdout = _TeeLogger(_sys.stdout, _log_path)
     print(f"\n===== TRAIN SESSION {time.strftime('%Y-%m-%d %H:%M:%S')} | log → {_log_path} =====")
     finetune_key_from = finetune_key_from or _os.environ.get("OKG_FINETUNE_FROM") or None
-    # MMoE là thành phần bắt buộc của TransMTL khi training. Nếu caller truyền
-    # use_mmoe=None (giá trị "chưa đặt"), coi như BẬT để tránh âm thầm suy biến
-    # về encoder-decoder thường. Muốn ablation thì phải truyền use_mmoe=False.
+    # MMoE is part of the proposed model, so None means ON. Pass use_mmoe=False for the ablation.
     if use_mmoe is None:
-        logger.warning("use_mmoe=None → ép BẬT MMoE cho training (mặc định bắt buộc).")
+        logger.warning("use_mmoe=None: MMoE is switched ON for training.")
         use_mmoe = True
 
     summary_lr_mult     = 2.0
@@ -365,17 +337,14 @@ def train_model(
     loss_norm_alpha     = 0.99
     weight_softmax_temp = 1.0
     patience            = 5
-    # Early-stop 25 (đã có luật "không đếm khi ROUGE1 còn lập đỉnh" nên an toàn;
-    # ph6/ph7 cho thấy 40 chỉ kéo thêm ~15 epoch chết ở cuối).
+    # Epochs in which ROUGE-1 still improves are not counted (see below)
     early_stop_patience = 25
-    # Seed điều khiển được (robustness/multi-seed): TM_SEED, mặc định 42.
     _seed = int(_os.environ.get("TM_SEED", "42"))
     seed_everything(_seed)
     print(f"[SEED] {_seed}")
     print(f"Using device: {device}")
     if train_csv is not None and val_csv is not None:
-        # CHẾ ĐỘ PRE-SPLIT: train.csv / val.csv riêng, vocab cố định trên tokenizer_csv
-        # (=trainval.csv). KHÔNG re-split -> "chia dữ liệu một lần duy nhất".
+        # Pre-split mode: separate train/val files and a fixed vocabulary
         print(f"[data] Pre-split: train={train_csv} | val={val_csv} | "
               f"tokenizer corpus={tokenizer_csv or train_csv}")
         train_loader, val_loader, _, vocab, pad_idx, word2idx, idx2word, _, ds = get_loaders_presplit(
@@ -383,15 +352,14 @@ def train_model(
             len_in, len_out, num_workers, batch_size, vocab_size=size_vocab, min_freq=3,
         )
     else:
-        # CHẾ ĐỘ CŨ (tương thích ngược): tự re-split CSV truyền vào 60/20/20.
+        # Legacy mode: split the given CSV 60/20/20
         train_loader, val_loader, _, vocab, pad_idx, word2idx, idx2word, _, ds = get_loaders(
             data_path, len_in, len_out, num_workers, batch_size,
             val_ratio=0.2, test_ratio=0.2, seed=42, min_freq=3, vocab_size=size_vocab,
         )
     tokenizer = getattr(ds, "tokenizer", None)
     if tokenizer is None:
-        logger.warning("Dataset không có .tokenizer — ROUGE sẽ dùng fallback ids_to_text.")
-    # đã bỏ use_synonym/synonym_path
+        logger.warning("Dataset has no .tokenizer; ROUGE falls back to ids_to_text.")
     emb_matrix = load_fasttext_bin_embeddings(word2idx, pretrained_vec_path, d_model, pad_idx)
     print("Initializing TransformerMTL...")
     model = TransformerMTL(
@@ -405,16 +373,16 @@ def train_model(
         mmoe_gate_temperature=mmoe_gate_temperature,
         mmoe_residual_scale=mmoe_residual_scale, use_mmoe=use_mmoe,
         use_copy=True,
-        use_ontokg=use_ontokg, kg_in_dim=768, kg_num_relations=9,   # NEW
+        use_ontokg=use_ontokg, kg_in_dim=768, kg_num_relations=9,
     )
     model = model.to(device)
 
-    # ── FINE-TUNE 2 GIAI ĐOẠN: backbone đóng băng, chỉ train key + KG ──
+    # Two-stage fine-tuning: frozen backbone, train only the keyphrase branch and its graph layers
     if finetune_key_from is not None:
         _state = load_checkpoint_state(finetune_key_from, device)
         _missing, _unexpected = model.load_state_dict(_state, strict=False)
-        print(f"[FT] Nạp backbone từ {finetune_key_from} "
-              f"(thiếu {len(_missing)} — là fusion/graph mới; thừa {len(_unexpected)})")
+        print(f"[FT] Backbone loaded from {finetune_key_from} "
+              f"(missing {len(_missing)}: new fusion/graph layers; unexpected {len(_unexpected)})")
         _trainable_mods = [model.final_key_proj, model.crf_decoder]
         if getattr(model, "graph_encoder", None) is not None:
             _trainable_mods.append(model.graph_encoder)
@@ -424,9 +392,8 @@ def train_model(
         for p in model.parameters():
             p.requires_grad = id(p) in _trainable_ids
         n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        print(f"[FT] Backbone ĐÓNG BĂNG. Chỉ train key head + CRF + fusion + GraphEncoder ({n_tr:,} tham số).")
+        print(f"[FT] Backbone FROZEN. Training only the key head + CRF + fusion + GraphEncoder ({n_tr:,} parameters).")
 
-    # NEW: khởi tạo OntoKGBridge (truy vấn đồ thị lúc train/validate)
     bridge = OntoKGBridge(
         d_model=d_model, enabled=use_ontokg,
         entity_emb_path=entity_emb_path, entity_idx_path=entity_idx_path,
@@ -442,11 +409,8 @@ def train_model(
     summary_keywords = ["summary", "sum", "decoder", "dec", "final", "out_proj", "generator", "decode"]
     key_keywords     = ["key", "crf", "final_key", "key_proj"]
     copy_keywords    = ["copy_gate"]
-    # NEW (ph6): graph_encoder/gated_fusion (nhánh key) vào nhóm LR 0.5x —
-    # bài học ph5: drift mạnh (Val KeyLoss 0.003→0.04) gây sụp CRF chu kỳ.
-    # NEW (ph8): kg_sum_fusion TÁCH RIÊNG ở LR 1x — ph6/ph7 cho thấy gate
-    # decoder "chết đói gradient" ở 0.5x (131 epoch bias chỉ nhích 0.08),
-    # KG không kịp đóng góp cho summary.
+    # Learning-rate groups. The graph layers of the keyphrase branch use a lower rate, because
+    # large updates made the CRF collapse. The summary fusion needs the full rate to open its gate.
     kg_keywords      = ["graph_encoder", "gated_fusion"]
     kgsum_keywords   = ["kg_sum_fusion"]
     summary_params = []
@@ -483,9 +447,9 @@ def train_model(
             {"params": summary_params, "lr": lr * summary_lr_mult},
             {"params": other_params,   "lr": lr},
             {"params": crf_params,     "lr": lr * crf_lr_mult},
-            # KG nhánh key: chậm + ổn định (điều khiển được: OKG_KG_LR_MULT, robustness nhóm KG)
+  # OKG_KG_LR_MULT
             {"params": kg_params,      "lr": lr * float(_os.environ.get("OKG_KG_LR_MULT", "0.5"))},
-            {"params": kgsum_params,   "lr": lr},          # NEW ph8: fusion decoder đủ LR để học
+            {"params": kgsum_params,   "lr": lr},  # summary fusion
         ],
         weight_decay=weight_decay,
     )
@@ -493,24 +457,19 @@ def train_model(
         [{"params": [weight_logits], "lr": lr * weight_lr_mult, "weight_decay": 0.0}],
         weight_decay=0.0,
     )
-    # NEW (ph8): thêm min_lr + patience 5. Bài học ph6/ph7: patience=3 làm LR
-    # sập về ~0 quanh epoch 60 → 50-70 epoch cuối ĐÓNG BĂNG hoàn toàn (metrics
-    # đứng im 4 chữ số thập phân, gate/F1 không nhích được) = lãng phí nửa run.
+    # min_lr keeps the learning rate from decaying to almost 0 long before training ends
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer_model, mode="min", factor=0.5, patience=5, min_lr=5e-6
     )
     avg_sum            = 1.0
     avg_key            = 1.0
     best_val_score     = -1.0
-    best_rouge1_seen   = 0.0  # NEW: đỉnh ROUGE1 val từng thấy (cho guard chọn checkpoint)
+    best_rouge1_seen   = 0.0  # best validation ROUGE-1 so far
     no_improve_counter = 0
-    epochs_since_best  = 0   # NEW
+    epochs_since_best  = 0
     use_fallback_mapper = False
-    # NEW (RESCUE, ph6): chống nhánh keyphrase sụp đổ (CRF rơi vào all-O).
-    # Bài học ph5: F1 val sụp về 0 hàng chục epoch liền (66-89), mỗi lần sụp
-    # còn phá lây backbone qua gradient key loss (SumLoss 3.91→4.41 @ep46).
-    # Cơ chế: chụp nhanh nhánh key ở đỉnh F1; khi F1 < 50% đỉnh thì khôi phục
-    # nhánh key + xoá trạng thái AdamW (momentum nổ) của các param đó.
+    # Rescue: the CRF can collapse to predicting only O. Keep a copy of the keyphrase branch at
+    # its best F1; if F1 drops below half of that, restore the copy and clear its AdamW state.
     best_key_f1          = 0.0
     _key_best_state      = None
     _last_rescue_epoch   = -10
@@ -537,12 +496,12 @@ def train_model(
             avg_key=avg_key,
             weight_softmax_temp=weight_softmax_temp,
             use_pcgrad=True,
-            bridge=bridge,                  # NEW
+            bridge=bridge,
         )
         val_res = validate(
             model, val_loader, device, pad_idx, ignore_index, label_smoothing,
             idx2word, tokenizer=tokenizer, use_fallback_mapper=use_fallback_mapper,
-            bridge=bridge,                  # NEW
+            bridge=bridge,
         )
         scheduler.step(val_res["val_sum_loss"])
         w_print = torch.softmax(
@@ -562,12 +521,10 @@ def train_model(
         )
         print(f"Auto-balancing weights: Sum ~ {w_print[0]:.4f}, Key ~ {w_print[1]:.4f}")
         print(f"Running avg norm: avg_sum={avg_sum:.6f}, avg_key={avg_key:.6f}")
-        # NEW (ph7): theo dõi gate fusion mỗi epoch — nếu bias sum-gate không
-        # nhích khỏi -1.5 sau ~30 epoch nghĩa là KG vẫn chưa đóng góp cho summary.
+        # Log the fusion gates: a bias that never moves means the graph is not being used
         if getattr(model, "kg_sum_fusion", None) is not None:
             print(f"KG gate bias: key={model.gated_fusion.gate.bias.item():+.3f}, "
                   f"sum={model.kg_sum_fusion.gate.bias.item():+.3f}")
-        # NEW (ph8): in LR hiện tại + VRAM đỉnh (chẩn đoán freeze & bộ nhớ)
         _lr_now = optimizer_model.param_groups[1]["lr"]
         if torch.cuda.is_available():
             _peak = torch.cuda.max_memory_allocated() / 2**30
@@ -576,11 +533,8 @@ def train_model(
         else:
             print(f"LR (shared): {_lr_now:.2e}")
         current_val_score = val_res["val_score"]
-        # NEW: lưu THÊM checkpoint "summary tốt nhất" (phục vụ chẩn đoán/ablation).
-        # Bài học ph4: ROUGE1 val còn leo (0.464→0.476) sau khi val_score đã chốt
-        # best — không có file này thì mất luôn checkpoint summary mạnh nhất.
-        # _improved_sum vẫn tính LUÔN (dùng cho luật early-stop bên dưới),
-        # nhưng chỉ GHI file khi save_sumbest=True (bỏ qua để tiết kiệm thời gian).
+        # Best-ROUGE checkpoint. The flag is always computed (early stopping uses it); the file is
+        # written only if save_sumbest=True.
         _improved_sum = val_res["rouge1"] > best_rouge1_seen
         if _improved_sum and save_sumbest:
             _sum_path = _os.path.splitext(save_score_path)[0] + "_sumbest.pt"
@@ -588,7 +542,7 @@ def train_model(
             print(f"💾 Saved BEST ROUGE1 {val_res['rouge1']:.4f} → {_sum_path}")
         best_rouge1_seen  = max(best_rouge1_seen, val_res["rouge1"])
 
-        # NEW (RESCUE, ph6): theo dõi đỉnh F1 và khôi phục nhánh key khi sụp.
+        # Rescue step (see above)
         if val_res["key_f1"] > best_key_f1:
             best_key_f1 = val_res["key_f1"]
             _key_best_state = {
@@ -598,17 +552,16 @@ def train_model(
             }
         elif (_key_best_state is not None and best_key_f1 >= 0.20
               and val_res["key_f1"] < 0.5 * best_key_f1
-              and epoch - _last_rescue_epoch >= 3):   # cooldown chống giật liên tục
+              and epoch - _last_rescue_epoch >= 3):  # cooldown
             model.load_state_dict(_key_best_state, strict=False)
             for _p in _key_branch_params:
                 optimizer_model.state.pop(_p, None)
             _last_rescue_epoch = epoch
-            print(f"[RESCUE] Key F1 {val_res['key_f1']:.4f} < 50% đỉnh "
-                  f"{best_key_f1:.4f} → khôi phục nhánh key từ đỉnh + reset AdamW.")
+            print(f"[RESCUE] Key F1 {val_res['key_f1']:.4f} < 50% of the peak "
+                  f"{best_key_f1:.4f} -> keyphrase branch restored, AdamW state cleared.")
 
-        # GUARD chọn checkpoint: chỉ nhận "best" khi ROUGE1 không tụt quá 8% so
-        # với đỉnh từng thấy. Bài học ph2: val_score=2*R1+F1 bị F1 "nháy" ở
-        # epoch 30 (R1 mới 0.41, còn đang tăng) chọn nhầm checkpoint non.
+        # Guard: accept a new best checkpoint only if ROUGE-1 is within 8% of its peak, so that a
+        # short F1 spike early in training is not selected
         _rouge_ok = val_res["rouge1"] >= 0.92 * best_rouge1_seen
         if current_val_score > best_val_score and _rouge_ok:
             best_val_score     = current_val_score
@@ -618,12 +571,11 @@ def train_model(
             print(f"✅ Saved BEST SCORE model: {current_val_score:.4f} → {save_score_path}")
         else:
             if current_val_score > best_val_score and not _rouge_ok:
-                print(f"[GUARD] val_score {current_val_score:.4f} cao hơn best nhưng "
-                      f"ROUGE1 {val_res['rouge1']:.4f} < 92% đỉnh {best_rouge1_seen:.4f} "
-                      f"→ KHÔNG lưu (tránh checkpoint F1-nháy).")
+                print(f"[GUARD] val_score {current_val_score:.4f} is higher than the best, but "
+                      f"ROUGE1 {val_res['rouge1']:.4f} < 92% of the peak {best_rouge1_seen:.4f} "
+                      f"-> not saved.")
             no_improve_counter += 1
-            # NEW (ph6): summary còn tiến bộ thì CHƯA đếm vào early-stop.
-            # Bài học ph4/ph5: dừng/cạn epoch khi ROUGE1 vẫn đang leo.
+            # Do not count towards early stopping while ROUGE-1 is still improving
             if _improved_sum:
                 epochs_since_best = 0
             else:
@@ -636,15 +588,15 @@ def train_model(
                             model.weight_logits.data[1] + SUM_LOGIT_FLOOR
                         )
                         print(
-                            f"[INFO] No improvement + sum weight thấp "
-                            f"({w[0].item():.3f}) → nudge logits về sum."
+                            f"[INFO] No improvement + low summary weight "
+                            f"({w[0].item():.3f}) -> logits nudged towards the summary task."
                         )
                     else:
                         print(f"[INFO] No improvement in {patience} epochs.")
                 no_improve_counter = 0
             if epochs_since_best >= early_stop_patience:
-                print(f"⛔ EARLY STOP tại epoch {epoch}: {early_stop_patience} epoch "
-                      f"không cải thiện (best val_score={best_val_score:.4f}).")
+                print(f"EARLY STOP at epoch {epoch}: {early_stop_patience} epochs "
+                      f"without improvement (best val_score={best_val_score:.4f}).")
                 break
     bridge.close()
     return best_val_score

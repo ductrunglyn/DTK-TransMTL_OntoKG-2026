@@ -1,28 +1,19 @@
-# bootstrap_significance.py
-"""
-Kiểm định Ý NGHĨA THỐNG KÊ giữa 2 model bằng PAIRED BOOTSTRAP (cho bài báo).
+"""Paired bootstrap test between two models evaluated on the same test set.
 
-Dùng để trả lời: khoảng cách metric giữa 2 model (vd ph8 KG-đúng vs ctrlShuffle
-KG-sai) có THẬT hay chỉ do may rủi của tập test?
+Documents are resampled with replacement B times; each resample uses the same document
+indices for both models (Koehn, 2004).
 
-Phương pháp: bootstrap theo TÀI LIỆU (resample có hoàn lại N tài liệu, B lần).
-Vì cùng tập test nên đây là paired test — mỗi lần resample dùng CHUNG chỉ số
-tài liệu cho cả hai model (khử phương sai chung, đúng chuẩn Koehn 2004).
+Metrics:
+  - Keyphrase F1 : micro-averaged, as in evaluate_keyphrase_lists
+  - ROUGE-1/2/L  : mean F-measure over the documents
 
-Metric:
-  - Keyphrase F1 : micro-average (gộp |pred|,|gold|,|match| rồi tính F1) —
-                   TÁI LẬP đúng evaluate_keyphrase_lists.
-  - ROUGE-1/2/L  : trung bình fmeasure theo tài liệu.
+Input : two .pkl files written by main.py --stage test --dump-preds
+Output: mean difference, 95% confidence interval and two-sided p-value of each metric
 
-Đầu vào: 2 file .pkl sinh bởi  `--dump-preds`  (main.py --stage test).
-Ra: mean Δ, khoảng tin cậy 95%, p-value 2 phía cho từng metric.
-
-Chạy:
+Usage:
   python OntoKG/bootstrap_significance.py \
-      --a Results_Score/preds_ph8.pkl \
-      --b Results_Score/preds_ctrlShuffle.pkl \
-      --name-a "ph8 (KG đúng)" --name-b "ctrlShuffle (KG sai)" \
-      --n-boot 10000
+      --a Results_Score/preds_full.pkl --b Results_Score/preds_base.pkl \
+      --name-a Full --name-b Baseline --n-boot 10000
 """
 import argparse
 import pickle
@@ -42,7 +33,7 @@ def load(path):
 
 
 def per_doc_counts(records):
-    """Trả về mảng numpy per-doc: n_pred, n_gold, n_match, r1, r2, rl."""
+    """Per-document arrays: n_pred, n_gold, n_match, r1, r2, rl."""
     npred, ngold, nmatch, r1, r2, rl = [], [], [], [], [], []
     for r in records:
         ps = {normalize_phrase(x) for x in r["pred_kws"]}
@@ -63,10 +54,10 @@ def f1_from_counts(npred, ngold, nmatch, idx):
 def bootstrap(A, B, n_boot, seed):
     N = len(A["r1"])
     assert len(B["r1"]) == N, (
-        f"Hai file khác số mẫu ({N} vs {len(B['r1'])}) — phải cùng test set!")
+        f"The files have different sizes ({N} vs {len(B['r1'])}): use the same test set!")
     rng = np.random.default_rng(seed)
 
-    # Điểm gốc (toàn tập)
+    # Scores on the full test set
     full = np.arange(N)
     base = {
         "Key F1": (f1_from_counts(A["npred"], A["ngold"], A["nmatch"], full),
@@ -78,7 +69,7 @@ def bootstrap(A, B, n_boot, seed):
 
     diffs = {k: np.empty(n_boot) for k in base}
     for b in range(n_boot):
-        idx = rng.integers(0, N, size=N)   # resample CHUNG cho cả A và B (paired)
+        idx = rng.integers(0, N, size=N)  # same resample for A and B (paired)
         diffs["Key F1"][b] = (f1_from_counts(A["npred"], A["ngold"], A["nmatch"], idx)
                               - f1_from_counts(B["npred"], B["ngold"], B["nmatch"], idx))
         diffs["ROUGE-1"][b] = A["r1"][idx].mean() - B["r1"][idx].mean()
@@ -95,7 +86,7 @@ def main():
     ap.add_argument("--name-b", default="B")
     ap.add_argument("--n-boot", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--out", default=None, help="ghi báo cáo ra file .txt")
+    ap.add_argument("--out", default=None, help="write the report to a .txt file")
     args = ap.parse_args()
 
     A = per_doc_counts(load(args.a))
@@ -104,19 +95,19 @@ def main():
 
     W = 74
     lines = ["=" * W,
-             f"PAIRED BOOTSTRAP  ({args.n_boot} lần, seed={args.seed})",
+             f"PAIRED BOOTSTRAP  ({args.n_boot} resamples, seed={args.seed})",
              f"A = {args.name_a}",
              f"B = {args.name_b}",
-             f"Số mẫu test = {len(A['r1'])}",
+             f"Test articles = {len(A['r1'])}",
              "=" * W,
              f"{'Metric':10s} {'A':>9s} {'B':>9s} {'ΔA-B':>9s} "
-             f"{'CI95% thấp':>11s} {'CI95% cao':>10s} {'p(2phía)':>10s} {'':>4s}",
+             f"{'CI95% low':>11s} {'CI95% high':>10s} {'p(2-sided)':>10s} {'':>4s}",
              "-" * W]
     for k in ("Key F1", "ROUGE-1", "ROUGE-2", "ROUGE-L"):
         a_v, b_v = base[k]
         d = diffs[k]
         lo, hi = np.percentile(d, [2.5, 97.5])
-        # p-value 2 phía: tỉ lệ mẫu bootstrap đổi dấu so với Δ trung bình
+        # Two-sided p-value: share of resamples whose difference has the opposite sign
         mean_d = d.mean()
         if mean_d >= 0:
             p = 2.0 * np.mean(d <= 0.0)
@@ -127,8 +118,8 @@ def main():
         lines.append(f"{k:10s} {a_v:9.4f} {b_v:9.4f} {mean_d:+9.4f} "
                      f"{lo:+11.4f} {hi:+10.4f} {p:10.4f} {sig:>4s}")
     lines += ["-" * W,
-              "Ý nghĩa: * p<.05  ** p<.01  *** p<.001  ns=không ý nghĩa.",
-              "CI95% KHÔNG chứa 0  <=>  khác biệt có ý nghĩa ở mức 0.05.",
+              "Significance: * p<.05  ** p<.01  *** p<.001  ns = not significant.",
+              "The 95% CI excludes 0 <=> the difference is significant at the 0.05 level.",
               "=" * W]
     report = "\n".join(lines)
     print(report)

@@ -1,36 +1,19 @@
-# module10_online_inference.py
-"""
-Module 10: Bổ trợ tri thức ĐỘNG tại thời điểm test cho TransMTL.
+"""Module 10: Build the subgraph of a new article at test time.
 
-Mục tiêu: hỗ trợ HAI KỊCH BẢN đánh giá mà người dùng yêu cầu, với cùng một
-checkpoint TransMTL + cùng một OntoKG đã huấn luyện trên train+val:
+Two modes, with the same checkpoint and the same graph built on train + val:
 
-  • OFFLINE (KG KHÔNG được cập nhật từ test):
-      - Trích entity từ văn bản test -> LIÊN KẾT vào KG train+val (CHỈ ĐỌC).
-      - Dựng subgraph chỉ gồm các entity ĐÃ CÓ trong KG + quan hệ ĐÃ CÓ trong KG
-        giữa chúng. KHÔNG thêm entity/quan hệ mới.
-      - Đo "tri thức tĩnh có sẵn hỗ trợ được bao nhiêu".
+  offline: link the entities of the test article to the graph (read-only). The subgraph holds
+           only entities and relations that are already in the graph.
+  online : offline + new entities (with PhoBERT embeddings) and new relations extracted from
+           the test article.
 
-  • ONLINE (KG được cập nhật từ chính văn bản đầu vào):
-      - Như trên, NHƯNG bổ sung thêm: entity MỚI (chưa có trong KG) được thêm vào
-        subgraph với embedding PhoBERT (inductive), và các quan hệ MỚI trích từ
-        văn bản test được thêm vào subgraph để bổ trợ TransMTL.
-      - Đo "cập nhật tri thức động hỗ trợ được bao nhiêu".
+Modules 2 (NER + concepts), 3 (linking) and 4 (relations) are reused; features and relations
+of known entities come from LocalKGRetriever. Subgraphs are cached by hash(mode||text), so
+only the first test run extracts entities.
 
-Thiết kế TÁI DÙNG các module sẵn có (không viết lại NER/linking/relation):
-  Module 2 (NER + concept)  -> Module 3 (entity linking) -> Module 4 (relation)
-  Module 7 (entity_embeddings.pt) qua LocalKGRetriever cho feature/quan hệ KG.
+This module loads large models: use a GPU.
 
-── PHASE 0 (tối ưu test-time) đã thêm:
-  • CACHE subgraph theo hash(mode||text) -> lần test đầu dựng cache, các lần sau
-    gần như tức thì (thay vì chạy lại NER+linking ~12h mỗi lần).
-  • Đếm COVERAGE: bao nhiêu bài test có subgraph khác rỗng (chẩn đoán KG có tới
-    model hay không).
-  • Nâng PRECISION linking: ngưỡng similarity cao + chỉ giữ entity known TIN CẬY.
-
-LƯU Ý: module này nạp mô hình nặng (PhoBERT NER + embedding). Chạy trên máy có GPU.
-
-Dependencies: torch, transformers, underthesea (giống Module 2/3/4).
+Dependencies: torch, transformers, underthesea
 """
 from __future__ import annotations
 
@@ -61,14 +44,13 @@ if not LOGGER.handlers:
     _h.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
     LOGGER.addHandler(_h)
 
-# NER model mặc định (khớp Module 2 __main__).
+# Default NER model (same as module 2)
 DEFAULT_NER_MODEL = "NlpHUST/ner-vietnamese-electra-base"
 DEFAULT_EMB_MODEL = "vinai/phobert-base-v2"
 
 
 def _rebuild_registry_emb_index(registry) -> None:
-    """EntityRegistry.load() KHÔNG dựng lại chỉ mục vector (_emb_buf) -> tầng 3
-    (embedding match) sẽ không hoạt động. Hàm này dựng lại từ registry.embeddings."""
+    """Rebuild the embedding index, which EntityRegistry.load() does not restore."""
     try:
         from OntoKG.module3_entity_linking import EMB_MATCH_LABELS
     except Exception:
@@ -87,9 +69,9 @@ def _rebuild_registry_emb_index(registry) -> None:
 
 
 class OnlineKGAugmenter:
-    """Trích + liên kết entity/quan hệ từ văn bản test rồi dựng subgraph cho TransMTL.
+    """Extract and link the entities and relations of a text, then build its subgraph.
 
-    mode = 'offline' (chỉ đọc KG) hoặc 'online' (bổ sung entity/quan hệ mới).
+    mode = 'offline' (read-only graph) or 'online' (adds new entities and relations).
     """
 
     def __init__(
@@ -100,30 +82,30 @@ class OnlineKGAugmenter:
         device: str = "cuda",
         ner_model_name: str = DEFAULT_NER_MODEL,
         emb_model_name: str = DEFAULT_EMB_MODEL,
-        use_wikidata: bool = False,          # tắt mặc định: nhanh + tất định khi test
+        use_wikidata: bool = False,  # off by default: faster and deterministic
         use_phonlp: bool = False,
-        similarity_threshold: float = 0.95,  # PHASE 0: nâng 0.92 -> 0.95 (precision cao hơn)
+        similarity_threshold: float = 0.95,  # stricter than in module 3
         embedding_dim: int = 768,
-        use_cache: bool = True,              # PHASE 0: cache subgraph test
+        use_cache: bool = True,
     ):
         if not HAS_TORCH:
-            raise RuntimeError("Cần torch: pip install torch")
+            raise RuntimeError("torch is required: pip install torch")
         self.embedding_dim = embedding_dim
         data_dir = str(data_dir)
 
-        # ── 1) KG tĩnh (train+val): embedding + uri->idx + quan hệ ngữ nghĩa ──
+        # 1) Graph built on train + val
         triples_jsonl = str(Path(entity_emb_path).resolve().parent.parent / "module4_triples.jsonl")
         self.kg = LocalKGRetriever(
             entity_emb_path=entity_emb_path, entity_idx_path=entity_idx_path,
             triples_jsonl=triples_jsonl, embedding_dim=embedding_dim,
         )
-        self.kg_emb = self.kg.emb               # (N, 768) đã train (Module 7)
+        self.kg_emb = self.kg.emb
         self.kg_uri_to_idx = self.kg.uri_to_idx
         self.edges_by_head = self.kg.edges_by_head
-        # PHASE 1.2: tập URI tin cậy (do LocalKGRetriever lọc; None = không lọc)
+  # None = nodes are not filtered
         self.trusted = getattr(self.kg, "trusted", None)
 
-        # ── 2) Module 2: NER + concept ────────────────────────
+        # 2) Module 2: NER + concepts
         from OntoKG.module2_ner_concept import Module2NerConceptExtractor
         ontology_concepts = self._load_ontology_concepts(data_dir)
         self.m2 = Module2NerConceptExtractor(
@@ -135,7 +117,7 @@ class OnlineKGAugmenter:
             concept_embedding_model_name=emb_model_name,
         )
 
-        # ── 3) Module 3: entity linking, NẠP registry train+val (chỉ đọc) ──
+        # 3) Module 3: linking, with the train + val registry (read-only)
         from OntoKG.module3_entity_linking import Module3EntityLinker, EntityRegistry
         self.m3 = Module3EntityLinker(
             embedding_model=emb_model_name, device=device,
@@ -148,13 +130,13 @@ class OnlineKGAugmenter:
             self.m3.registry = EntityRegistry.load(reg_path)
             _rebuild_registry_emb_index(self.m3.registry)
         else:
-            LOGGER.warning("Không thấy %s — linking sẽ tạo URI mới, ít khớp KG.", reg_path)
+            LOGGER.warning("%s not found: linking will create new URIs that rarely match the graph.", reg_path)
 
-        # ── 4) Module 4: relation extraction ───────────────────
+        # 4) Module 4: relations
         from OntoKG.module4_relation_extraction import Module4RelationExtractor
         self.m4 = Module4RelationExtractor()
 
-        # ── PHASE 0: cache subgraph + đếm coverage ─────────────
+        # Subgraph cache and coverage counters
         self.use_cache = use_cache
         self._cache_path = os.path.join(data_dir, "test_sg_cache.pkl")
         self._cache: Dict[str, Any] = {}
@@ -162,22 +144,19 @@ class OnlineKGAugmenter:
             try:
                 with open(self._cache_path, "rb") as f:
                     self._cache = pickle.load(f)
-                LOGGER.info("Nạp cache subgraph test: %d mục từ %s",
+                LOGGER.info("Test subgraph cache loaded: %d items from %s",
                             len(self._cache), self._cache_path)
             except Exception as e:
-                LOGGER.warning("Không đọc được cache (%s) — bỏ qua.", e)
+                LOGGER.warning("Could not read the cache (%s); ignored.", e)
                 self._cache = {}
         self._n_total = 0
         self._n_nonempty = 0
 
-        # ── THÍ NGHIỆM CAN THIỆP ONTOLOGY (đọc từ biến môi trường) ──────
-        # Chứng minh: cập nhật ở tầng ONTOLOGY (schema) tự động lan xuống
-        # mọi cạnh instance trong KG rồi tới CẢ 2 TASK — áp dụng SAU cache
-        # nên không cần dựng lại cache, mỗi biến thể chỉ tốn 1 lần test.
-        #   OKG_DROP_RELATIONS="relatedTo,occursAt": xoá LOẠI quan hệ khỏi schema
-        #   OKG_UNTYPE_EDGES=1 : chỉ-KG — giữ kết nối, xoá phân loại quan hệ
-        #   OKG_NO_EDGES=1     : chỉ-thực-thể — bỏ toàn bộ cạnh quan hệ
-        #   OKG_EMPTY_SUBGRAPH=1: không-KG — subgraph rỗng (đối chứng)
+        # Ontology ablations, applied after the cache so that it can be reused:
+        #   OKG_DROP_RELATIONS="relatedTo,occursAt": remove these relation types
+        #   OKG_UNTYPE_EDGES=1  : merge all relation types into one
+        #   OKG_NO_EDGES=1      : keep the entities, remove all edges
+        #   OKG_EMPTY_SUBGRAPH=1: empty subgraph (control)
         from OntoKG.module9_local_retrieval import RELATION_TO_ID as _R2I
         _drop = os.environ.get("OKG_DROP_RELATIONS", "").strip()
         self._iv_drop_ids = ({_R2I[r.strip()] for r in _drop.split(",") if r.strip() in _R2I}
@@ -191,12 +170,12 @@ class OnlineKGAugmenter:
                         _drop or "-", self._iv_untype, self._iv_noedge, self._iv_empty)
 
     def _apply_ontology_intervention(self, sg):
-        """Áp can thiệp ontology lên subgraph numpy (bản SAO — không làm bẩn cache)."""
+        """Apply the ontology ablations to a copy of the subgraph (the cache is not modified)."""
         if sg is None or self._iv_empty:
             return None
         if not (self._iv_drop_ids or self._iv_untype or self._iv_noedge):
             return sg
-        sg = dict(sg)                       # copy nông: cache giữ bản gốc
+        sg = dict(sg)
         ei = np.asarray(sg["edge_index"])
         et = np.asarray(sg["edge_type"])
         if self._iv_noedge or ei.size == 0:
@@ -211,11 +190,9 @@ class OnlineKGAugmenter:
         sg["edge_index"], sg["edge_type"] = ei, et
         return sg
 
-    # ------------------------------------------------------------------ #
     @staticmethod
     def _cache_key(text: str, mode: str) -> str:
-        # Bán kính subgraph tham gia khoá cache (hops=1 giữ nguyên khoá cũ
-        # để không vô hiệu cache hiện có).
+        # The subgraph radius is part of the cache key (hops = 1 keeps the original key)
         _hops = os.environ.get("OKG_SUBGRAPH_HOPS", "1")
         _tag = mode if _hops == "1" else f"{mode}|hops{_hops}"
         return hashlib.md5(f"{_tag}||{text or ''}".encode("utf-8")).hexdigest()
@@ -233,12 +210,10 @@ class OnlineKGAugmenter:
             if isinstance(data, list):
                 return data
         except Exception as e:
-            LOGGER.warning("Không đọc được ontology concepts: %s", e)
+            LOGGER.warning("Could not read the ontology concepts: %s", e)
         return []
 
-    # ------------------------------------------------------------------ #
-    #  Trích + liên kết 1 văn bản -> (entities đã link, triples)          #
-    # ------------------------------------------------------------------ #
+    # Text -> (linked entities, triples)
     def process_text(self, text: str, title: str = "", topic_list: Optional[List[str]] = None) -> Dict[str, Any]:
         record = {
             "article_id": "__online__",
@@ -249,19 +224,17 @@ class OnlineKGAugmenter:
             "topic_list": topic_list or [],
             "cleaned_keywords": [],
         }
-        r2 = self.m2.process_record(record)        # + ner_entities, concept_mentions
-        r3 = self.m3.process_record(r2)            # + uri, embedding cho mỗi entity
-        _, triples = self.m4.process_record(r3)    # quan hệ (Triple)
+        r2 = self.m2.process_record(record)  # + ner_entities, concept_mentions
+        r3 = self.m3.process_record(r2)  # + URI and embedding of each entity
+        _, triples = self.m4.process_record(r3)  # relations
         return {"linked": r3, "triples": triples}
 
-    # ------------------------------------------------------------------ #
-    #  Dựng subgraph cho 1 văn bản theo mode                              #
-    # ------------------------------------------------------------------ #
+    # Subgraph of one text
     def build_subgraph(self, processed: Dict[str, Any], mode: str = "offline") -> Optional[Dict[str, Any]]:
         linked = processed["linked"]
         triples = processed["triples"]
 
-        # Gom entity (NER + concept), dedupe theo URI, giữ embedding PhoBERT nếu có.
+        # Entities (NER + concepts), one per URI
         ent_emb: Dict[str, Optional[np.ndarray]] = {}
         order: List[str] = []
         for ent in list(linked.get("ner_entities", [])) + list(linked.get("concept_mentions", [])):
@@ -274,7 +247,7 @@ class OnlineKGAugmenter:
                                 if emb is not None else None)
                 order.append(uri)
 
-        # PHASE 0 + 1.2: entity known + TIN CẬY (bỏ entity nhiễu để tăng precision).
+        # Known and trusted entities
         def _is_known_trusted(u: str) -> bool:
             if u not in self.kg_uri_to_idx:
                 return False
@@ -283,15 +256,15 @@ class OnlineKGAugmenter:
         known = {u for u in order if _is_known_trusted(u)}
 
         if mode == "offline":
-            node_uris = [u for u in order if u in known]      # chỉ entity đã có trong KG (tin cậy)
+            node_uris = [u for u in order if u in known]  # entities already in the graph
         else:  # online
-            # online: giữ known-trusted + entity mới (embedding PhoBERT)
+            # Also keep the new entities
             node_uris = [u for u in order if (u in known) or (u not in self.kg_uri_to_idx)]
 
         if not node_uris:
             return None
 
-        # R2 (đồng bộ với module9 đường train): mở rộng 1 vòng láng giềng tin cậy
+        # Two hops: add trusted neighbours, as in module 9
         _hops = int(os.environ.get("OKG_SUBGRAPH_HOPS", "1"))
         if _hops >= 2:
             _max_nb = int(os.environ.get("OKG_HOP2_MAX_NEIGHBORS", "5"))
@@ -309,7 +282,7 @@ class OnlineKGAugmenter:
 
         uri_to_local = {u: i for i, u in enumerate(node_uris)}
 
-        # Node features (768): known -> embedding KGE đã train; new -> PhoBERT; else 0.
+        # Node features: graph embedding if known, PhoBERT if new, zeros otherwise
         feat = np.zeros((len(node_uris), self.embedding_dim), dtype=np.float32)
         for u, i in uri_to_local.items():
             if u in self.kg_uri_to_idx:
@@ -328,13 +301,13 @@ class OnlineKGAugmenter:
                     seen.add(key)
                     heads.append(key[0]); tails.append(key[1]); etypes.append(rid)
 
-        # (a) Quan hệ ĐÃ CÓ trong KG giữa các node known (cả offline & online).
+        # (a) Relations of the graph between known nodes
         for u in node_uris:
             if u in known:
                 for tl, rid in self.edges_by_head.get(u, ()):  # noqa
                     _add_edge(u, tl, rid)
 
-        # (b) ONLINE: thêm quan hệ MỚI trích từ chính văn bản test.
+        # (b) Online: new relations extracted from the article
         if mode == "online":
             for tr in triples:
                 rel = getattr(tr, "relation", None) if not isinstance(tr, dict) else tr.get("relation")
@@ -355,16 +328,14 @@ class OnlineKGAugmenter:
     def subgraph_to_torch(self, sg: Dict[str, Any]):
         return self.kg.subgraph_to_torch(sg)
 
-    # ------------------------------------------------------------------ #
-    #  Dựng kg_batch cho cả batch văn bản (dùng trong tester)            #
-    # ------------------------------------------------------------------ #
+    # kg_batch for a batch of texts (used by the tester)
     def build_kg_batch(self, texts: List[str], mode: str = "offline") -> List[Optional[Dict[str, Any]]]:
         kg_batch: List[Optional[Dict[str, Any]]] = []
         dirty = False
         for txt in texts:
             key = self._cache_key(txt or "", mode) if self.use_cache else None
             if self.use_cache and key in self._cache:
-                sg = self._cache[key]                       # dict numpy hoặc None (đã cache)
+                sg = self._cache[key]  # numpy dict or None
             else:
                 try:
                     processed = self.process_text(txt or "")
@@ -375,9 +346,8 @@ class OnlineKGAugmenter:
                 if self.use_cache:
                     self._cache[key] = sg
                     dirty = True
-            # Can thiệp ontology (nếu bật qua env) — áp SAU cache, trên bản sao
             sg_eff = self._apply_ontology_intervention(sg)
-            # đếm coverage (theo subgraph THỰC TẾ đưa vào model)
+            # Coverage of the subgraphs that reach the model
             self._n_total += 1
             if sg_eff is not None and len(sg_eff.get("uris", [])) > 0:
                 self._n_nonempty += 1
@@ -393,17 +363,16 @@ class OnlineKGAugmenter:
             with open(self._cache_path, "wb") as f:
                 pickle.dump(self._cache, f)
         except Exception as e:
-            LOGGER.debug("Không lưu được cache: %s", e)
+            LOGGER.debug("Could not save the cache: %s", e)
 
     def close(self):
-        # PHASE 0: báo COVERAGE để biết KG có thực sự tới model lúc test không.
         if self._n_total > 0:
             pct = 100.0 * self._n_nonempty / self._n_total
-            LOGGER.info("Test KG coverage: %d/%d bài có subgraph khác rỗng (%.1f%%)",
+            LOGGER.info("Test KG coverage: %d/%d articles have a non-empty subgraph (%.1f%%)",
                         self._n_nonempty, self._n_total, pct)
             if pct < 20.0:
-                LOGGER.warning("Coverage THẤP (<20%%): KG gần như không đóng góp lúc test. "
-                               "Cân nhắc mode='online', hạ ngưỡng lọc, hoặc kiểm tra linking.")
+                LOGGER.warning("LOW coverage (<20%%): the graph hardly contributes at test time. "
+                               "Try mode='online', relax the filter, or check the linking step.")
         self._save_cache()
         try:
             self.kg.close()

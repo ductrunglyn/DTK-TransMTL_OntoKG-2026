@@ -1,4 +1,3 @@
-# train.py
 import ast
 import logging
 import os
@@ -22,12 +21,11 @@ except ImportError:
     try:
         import fasttext_wheel as fasttext
     except ImportError:
-        print("⚠️ Lỗi import fasttext. Vui lòng cài đặt.")
+        print("WARNING: could not import fasttext. Please install it.")
 
 logger = logging.getLogger("preprocessing")
 logger.setLevel(logging.INFO)
 
-# --- 0. HÀM CỐ ĐỊNH SEED ---
 def seed_everything(seed=42):
     random.seed(seed)
     os.environ['PYTHONHASHSEED'] = str(seed)
@@ -37,11 +35,9 @@ def seed_everything(seed=42):
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
-    print(f"🔒 Đã cố định Seed = {seed}")
+    print(f"Random seed = {seed}")
 
-# -------------------------
-# Utils: normalization + corpus creation + tokenizer training + checksum
-# -------------------------
+# Normalisation, corpus creation, tokenizer training and checksum
 def normalize_text(text: Optional[str]) -> str:
     if text is None:
         return ""
@@ -51,13 +47,12 @@ def normalize_text(text: Optional[str]) -> str:
     return unicodedata.normalize("NFC", s)
 
 def parse_keywords_field(value) -> List[str]:
-    """
-    Parse trường `cleaned_keywords` từ CSV gốc một cách thống nhất với
-    OntoKG/module1_preprocess.parse_list_like. Hỗ trợ:
-      - list/tuple/set Python
-      - chuỗi kiểu "['a', 'b']"  (ast.literal_eval)
-      - chuỗi ngăn cách bằng dấu , ; |
-    Trả về list[str] đã strip, bỏ rỗng.
+    """Parse the `cleaned_keywords` field in the same way as
+    OntoKG/module1_preprocess.parse_list_like. Accepts:
+      - a Python list/tuple/set
+      - a string such as "['a', 'b']"  (ast.literal_eval)
+      - a string separated by , ; or |
+    Returns a list of stripped, non-empty strings.
     """
     if value is None:
         return []
@@ -79,9 +74,8 @@ def parse_keywords_field(value) -> List[str]:
         else:
             items = re.split(r"\s*[,;|]\s*", text)
     else:
-        # scalar (vd float nan từ pandas) -> bỏ qua nếu là nan
         try:
-            if value != value:  # NaN check
+            if value != value:  # NaN
                 return []
         except Exception:
             pass
@@ -105,9 +99,9 @@ def build_corpus_from_csv(csv_file, out_corpus_path, text_col="content", summary
     df = pd.read_csv(csv_file)
     if keywords_col not in df.columns:
         raise ValueError(
-            f"CSV '{csv_file}' thiếu cột bắt buộc '{keywords_col}'. "
-            f"Các cột hiện có: {list(df.columns)}. "
-            f"Pipeline yêu cầu cột 'cleaned_keywords' (KHÔNG fallback sang 'keywords')."
+            f"CSV '{csv_file}' is missing the required column '{keywords_col}'. "
+            f"Columns found: {list(df.columns)}. "
+            f"The pipeline needs 'cleaned_keywords' (there is no fallback to 'keywords')."
         )
     os.makedirs(os.path.dirname(out_corpus_path) or ".", exist_ok=True)
     with open(out_corpus_path, "w", encoding="utf-8") as fout:
@@ -141,7 +135,7 @@ def ensure_tokenizer_for_csv(csv_file, vocab_size, min_frequency, tokenizer_dir=
     corpus_path = os.path.join(tokenizer_dir, corpus_name)
     sha_path = os.path.join(tokenizer_dir, "corpus.sha256")
 
-    # If tokenizer exists and checksum present, compare without rebuilding corpus.
+    # If the tokenizer and its checksum exist, compare without rebuilding the corpus
     if os.path.exists(vocab_path) and os.path.exists(merges_path) and os.path.exists(sha_path):
         build_corpus_from_csv(csv_file, corpus_path)
         new_sha = compute_file_sha256(corpus_path)
@@ -161,11 +155,10 @@ def ensure_tokenizer_for_csv(csv_file, vocab_size, min_frequency, tokenizer_dir=
                 f.write(compute_file_sha256(corpus_path))
             return tokenizer_dir
 
-    # If tokenizer files missing (or sha missing), create corpus and train
+    # Otherwise create the corpus and train the tokenizer
     logger.info(f"Tokenizer missing or incomplete in {tokenizer_dir}. Building corpus and training tokenizer...")
     build_corpus_from_csv(csv_file, corpus_path)
     train_bpe_tokenizer(corpus_path, tokenizer_dir, vocab_size=vocab_size, min_frequency=min_frequency)
-    # write checksum
     try:
         sha = compute_file_sha256(corpus_path)
         with open(sha_path, "w", encoding="utf-8") as f:
@@ -174,25 +167,20 @@ def ensure_tokenizer_for_csv(csv_file, vocab_size, min_frequency, tokenizer_dir=
         logger.warning("Could not write corpus checksum file.")
     return tokenizer_dir
 
-# -------------------------
-# Helper: get words spans from text (whitespace-based)
-# -------------------------
+# Word spans of a text (whitespace-based)
 def get_word_spans(text: str) -> List[Tuple[str, int, int]]:
     spans = []
     for m in re.finditer(r'\S+', text):
         spans.append((m.group(0), m.start(), m.end()))
     return spans
 
-# -------------------------
-# Normalize keyword for matching (strip surrounding punctuation, lower)
-# -------------------------
+# Normalise a keyword for matching (strip surrounding punctuation, lower-case)
 def normalize_keyword_for_matching(kw: str) -> str:
     if kw is None:
         return ""
     s = unicodedata.normalize("NFC", str(kw)).strip()
     s = re.sub(r'\s+', ' ', s)
     s = s.lower()
-    # strip surrounding punctuation/quotes that often are not part of the phrase
     s = s.strip(" \"'“”‘’(),.:;!?—-[]{}<>")
     return s
 
@@ -211,13 +199,10 @@ def find_token_span_for_keyword(raw_text: str, token_offsets: List[Tuple[int, in
         tok_start = None
         tok_end = None
         for ti, (ts, te) in enumerate(token_offsets):
-            # skip tokens entirely before span
             if te <= idx:
                 continue
-            # tokens entirely after span -> stop scanning
             if ts >= end_char:
                 break
-            # intersection exists
             if tok_start is None:
                 tok_start = ti
             tok_end = ti
@@ -226,9 +211,7 @@ def find_token_span_for_keyword(raw_text: str, token_offsets: List[Tuple[int, in
         start = idx + 1
     return out_spans
 
-# -------------------------
-# Convert subword BIOES -> word BIOES (for evaluation)
-# -------------------------
+# Convert subword BIOES tags to word-level keyphrases (for evaluation)
 def subword_labels_to_word_labels(subword_labels: List[int], token_to_word_map: List[int], num_words: int, labels_map: Dict[str,int] = LABELS) -> List[int]:
     O = labels_map["O"]; B = labels_map["B"]; I = labels_map["I"]; E = labels_map["E"]; S = labels_map["S"]
     word_labels = [O] * num_words
@@ -239,32 +222,29 @@ def subword_labels_to_word_labels(subword_labels: List[int], token_to_word_map: 
         if tag == O:
             i += 1
             continue
-        # if single-token S
+        # Single-token keyphrase
         if tag == S:
             w = token_to_word_map[i]
             if 0 <= w < num_words:
                 word_labels[w] = S
             i += 1
             continue
-        # if B: find end (E) or consume until a token labeled E is found
+        # B: extend to the matching E
         if tag == B:
             j = i
             while j < n and int(subword_labels[j]) != E:
                 j += 1
             if j >= n:
-                # no explicit E found; treat span until last non-O token
+                # No E found: end the span at the last non-O token
                 j = i
                 while j + 1 < n and int(subword_labels[j + 1]) in (I,):
                     j += 1
-            # token indices i..j inclusive form one keyword span
             w_start = token_to_word_map[i]
             w_end = token_to_word_map[j]
             if w_start == w_end:
-                # entire keyword falls in one word -> S
                 if 0 <= w_start < num_words:
                     word_labels[w_start] = S
             else:
-                # multiple words
                 if 0 <= w_start < num_words:
                     word_labels[w_start] = B
                 for w in range(w_start + 1, w_end):
@@ -274,32 +254,29 @@ def subword_labels_to_word_labels(subword_labels: List[int], token_to_word_map: 
                     word_labels[w_end] = E
             i = j + 1
             continue
-        # Unexpected tag (I/E) at this point: try to skip
+        # Unexpected I/E tag: skip it
         i += 1
     return word_labels
 
-# --- Helper Functions ---
 def load_fasttext_bin_embeddings(word2idx, bin_path, d_model, pad_idx=0):
-    """
-    Tao ma tran embedding tu FastText .bin. (DA BO module tu dong nghia.)
-    """
+    """Build the embedding matrix from a fastText .bin file."""
 
     if not os.path.exists(bin_path):
-        print(f"LOI: Khong tim thay file vector tai '{bin_path}'\n"
-              f"     -> Embedding se duoc KHOI TAO NGAU NHIEN (chat luong thap hon).\n"
-              f"     -> Tai cc.vi.300.bin theo README.md muc 2.2, hoac dat bien moi truong "
-              f"PRETRAINED_VEC=/duong/dan/cc.vi.300.bin")
+        print(f"ERROR: Vector file not found: '{bin_path}'\n"
+              f"     -> Embeddings will be initialised RANDOMLY (lower quality).\n"
+              f"     -> Download cc.vi.300.bin (see 'fastText vectors' in README.md) or set "
+              f"PRETRAINED_VEC=/path/to/cc.vi.300.bin")
         return None
 
-    print(f"Dang load FastText model tu {bin_path}...")
+    print(f"Loading the fastText model from {bin_path}...")
     fasttext.FastText.eprint = lambda x: None
     ft_model = fasttext.load_model(bin_path)
 
     vec_dim = ft_model.get_dimension()
     if vec_dim != d_model:
-        print(f"CANH BAO: Dimension model ({vec_dim}) KHAC d_model ({d_model}).")
+        print(f"WARNING: vector dimension ({vec_dim}) differs from d_model ({d_model}).")
 
-    print("Dang tao ma tran embedding co so...")
+    print("Building the embedding matrix...")
     ft_vocab = set(ft_model.get_words())
     vocab_size = len(word2idx)
     embedding_matrix = np.zeros((vocab_size, d_model), dtype='float32')
@@ -309,12 +286,12 @@ def load_fasttext_bin_embeddings(word2idx, bin_path, d_model, pad_idx=0):
     for word, i in word2idx.items():
         if i == pad_idx:
             continue
-        # Uu tien 1: Chinh xac
+        # 1. Exact word
         if word in ft_vocab:
             embedding_matrix[i] = ft_model.get_word_vector(word)
             exact_cnt += 1
             continue
-        # Uu tien 2: Tu ghep (dau _)
+        # 2. Compound word (joined with "_"): combine its parts
         if '_' in word:
             subwords = word.split('_')
             valid_vecs = []
@@ -327,7 +304,7 @@ def load_fasttext_bin_embeddings(word2idx, bin_path, d_model, pad_idx=0):
                 embedding_matrix[i] = np.mean(valid_vecs, axis=0)
                 compound_cnt += 1
                 continue
-        # Uu tien 3: Generated
+        # 3. Vector generated by fastText from character n-grams
         embedding_matrix[i] = ft_model.get_word_vector(word)
         generated_cnt += 1
 
@@ -335,7 +312,7 @@ def load_fasttext_bin_embeddings(word2idx, bin_path, d_model, pad_idx=0):
     del ft_vocab
 
     total = exact_cnt + compound_cnt + generated_cnt
-    print(f"Da tao vector: {total}/{vocab_size}")
+    print(f"Vectors created: {total}/{vocab_size}")
     print(f"  Exact: {exact_cnt} | Compound: {compound_cnt} | Generated: {generated_cnt}")
 
     return embedding_matrix
@@ -382,6 +359,4 @@ def convert_tags_to_keyphrases(tag_seq: List[int], token_words: List[str]) -> Li
         if x not in seen: final.append(x); seen.add(x)
     return final
 
-# Lưu ý: evaluate_keyphrase_lists() đã được gỡ khỏi đây (bản trùng, không dùng).
-# Dùng bản chính thức trong transmtl/evaluation.py.
 

@@ -1,13 +1,9 @@
-# ontokg_fusion.py
-"""
-Cac thanh phan tich hop OntoKG vao TransMTL.
-Them vao model: GraphEncoder (R-GCN + GAT) + GatedFusion.
+"""Layers that inject OntoKG into TransMTL: GraphEncoder (R-GCN + GATv2) and gated fusion.
 
-Xu ly mismatch dimension: entity embedding 768 chieu -> d_model (vd 300).
-Thiet ke ADDITIVE: neu kg_batch=None, model chay nhu cu (phuc vu ablation).
+Entity embeddings (768-d) are projected to d_model. With kg_batch=None the model runs as
+the baseline.
 
-Dependencies: torch, torch_geometric (cho R-GCN/GAT)
-  pip install torch_geometric
+Dependencies: torch, torch_geometric
 """
 import torch
 import torch.nn as nn
@@ -19,14 +15,12 @@ try:
 except ImportError:
     HAS_PYG = False
 
-# So loai quan he ngu nghia (khop SEMANTIC_RELATIONS trong module9)
+# Must match SEMANTIC_RELATIONS in OntoKG/module9_local_retrieval.py
 NUM_RELATIONS = 9
 
 
 class GraphEncoder(nn.Module):
-    """
-    Ma hoa subgraph OntoKG: 768-d entity embedding -> d_model.
-    Kien truc: Linear(768->d) -> R-GCN x2 (theo loai quan he) -> GAT-v2.
+    """Encode an OntoKG subgraph: Linear(768 -> d) -> R-GCN x 2 (per relation type) -> GATv2.
     """
     def __init__(self, in_dim=768, d_model=300, num_relations=NUM_RELATIONS,
                  num_bases=4, dropout=0.1):
@@ -37,22 +31,21 @@ class GraphEncoder(nn.Module):
             self.rgcn2 = RGCNConv(d_model, d_model, num_relations, num_bases=num_bases)
             self.gat   = GATv2Conv(d_model, d_model, heads=1, concat=False)
         else:
-            # Fallback: chi dung projection + MLP neu khong co torch_geometric
+            # Without torch_geometric: projection + MLP only
             self.fallback = nn.Sequential(
                 nn.Linear(d_model, d_model), nn.ReLU(), nn.Linear(d_model, d_model)
             )
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x, edge_index, edge_type):
-        """
-        x:          (N, 768) node features
+        """x:          (N, 768) node features
         edge_index: (2, E)
         edge_type:  (E,)
-        -> tra ve (N, d_model)
+        Returns (N, d_model).
         """
-        h = self.proj(torch.nan_to_num(x))    # 768 -> d_model (chống NaN từ embedding)
+        h = self.proj(torch.nan_to_num(x))  # guards against NaN embeddings
         if not HAS_PYG or edge_index.size(1) == 0:
-            # Khong co canh hoac thieu PyG -> chi dung node feature
+            # No edges or no torch_geometric: use the node features only
             return self.dropout(self.fallback(h) if not HAS_PYG else h)
         h = F.relu(self.rgcn1(h, edge_index, edge_type))
         h = self.dropout(h)
@@ -62,10 +55,8 @@ class GraphEncoder(nn.Module):
 
 
 class GatedFusion(nn.Module):
-    """
-    Hoi tu bieu dien token (H_tok) voi entity embedding (E_kg).
-    Cross-attention + sigmoid gate -> H'_tok.
-    Cong sigmoid tu dieu phoi ty trong text vs KG (chong hallucination).
+    """Fuse token states (H_tok) with entity embeddings (E_kg) in the keyphrase branch:
+    cross-attention, then a sigmoid gate that balances text and graph.
     """
     def __init__(self, d_model, num_heads=4, dropout=0.1):
         super().__init__()
@@ -73,30 +64,26 @@ class GatedFusion(nn.Module):
             d_model, num_heads, dropout=dropout, batch_first=True
         )
         self.gate  = nn.Linear(d_model * 2, 1)
-        # Khoi tao cong "dong": bat dau ~baseline (gate≈sigmoid(-3)≈0.05),
-        # model tu hoc MO cong chi o noi KG thuc su giup -> tranh bom nhieu
-        # KG (TransE yeu) lam tut ROUGE luc dau.
+        # The gate starts almost closed (sigmoid(-3) = 0.05), so training starts close to the
+        # baseline and the model opens the gate only where the graph helps.
         nn.init.zeros_(self.gate.weight)
-        # Bias khởi tạo điều khiển được (robustness nhóm KG): OKG_GATE_BIAS_KEY
         import os as _os
         nn.init.constant_(self.gate.bias,
                           float(_os.environ.get("OKG_GATE_BIAS_KEY", "-3.0")))
         self.norm  = nn.LayerNorm(d_model)
 
     def forward(self, H_tok, E_kg, kg_padding_mask=None):
-        """
-        H_tok:           (B, T, d) bieu dien token tu text encoder
-        E_kg:            (B, N, d) entity embedding tu GraphEncoder
-        kg_padding_mask: (B, N) True o vi tri padding (entity gia)
-        -> tra ve (B, T, d) H'_tok da tich hop tri thuc do thi
+        """H_tok:           (B, T, d) token states from the text encoder
+        E_kg:            (B, N, d) entity embeddings from GraphEncoder
+        kg_padding_mask: (B, N) True at padding positions
+        Returns (B, T, d).
         """
         attn_out, _ = self.cross_attn(
             query=H_tok, key=E_kg, value=E_kg,
             key_padding_mask=kg_padding_mask,
         )
-        # Chong NaN: neu mot sample bi mask toan bo (khong co entity) thi
-        # MultiheadAttention tra ve NaN. nan_to_num dua ve 0 -> sample do
-        # khong nhan tri thuc KG (tuong duong baseline), khong lam hong batch.
+        # An article without entities is fully masked and MultiheadAttention returns NaN;
+        # nan_to_num turns that into 0, i.e. no graph contribution.
         attn_out = torch.nan_to_num(attn_out)
         gate   = torch.sigmoid(self.gate(torch.cat([H_tok, attn_out], dim=-1)))
         fused  = H_tok + gate * attn_out
@@ -104,16 +91,11 @@ class GatedFusion(nn.Module):
 
 
 class GatedKGDecoderFusion(nn.Module):
-    """
-    Fusion KG -> DECODER cho task SUMMARY (ph5).
-    Trang thai decoder (H_dec) cross-attention sang entity embedding (E_kg),
-    cong vao bang residual + sigmoid gate khoi tao "dong".
+    """Fuse entity embeddings (E_kg) into the decoder states (H_dec) in the summary branch.
 
-    Khac GatedFusion (nhanh key): KHONG dung LayerNorm o dau ra, de luc
-    khoi tao (gate ~ sigmoid(-3) ~ 0.05) mo hinh gan nhu IDENTITY — decoder
-    chay dung nhu baseline, roi tu hoc MO cong o cho KG thuc su giup sinh
-    tom tat (ten thuc the, quan he ngu nghia). Tranh lap lai bai hoc ph1/ph2:
-    thay doi cung buoc phan phoi dau vao decoder lam tut ROUGE.
+    Residual cross-attention with a gate that starts almost closed. Unlike GatedFusion there is
+    no LayerNorm on the output, so at initialisation the layer is close to the identity and
+    the decoder input distribution does not change abruptly, which would lower ROUGE.
     """
     def __init__(self, d_model, num_heads=4, dropout=0.1):
         super().__init__()
@@ -121,40 +103,35 @@ class GatedKGDecoderFusion(nn.Module):
             d_model, num_heads, dropout=dropout, batch_first=True
         )
         self.gate = nn.Linear(d_model * 2, 1)
-        # Gate init -1.5 (sigmoid≈0.18) thay vì -3 (≈0.05): ph6 cho thấy gate
-        # -3 bị "chết đói gradient" (sau 131 epoch bias chỉ nhích -3→-2.91,
-        # KG không kịp đóng góp gì cho summary). -1.5 đủ mở để học nhưng vẫn
-        # đủ nhỏ để không phá phân phối decoder lúc đầu.
+        # Initial bias -1.5 (sigmoid = 0.18): with -3 the gate received too little gradient to
+        # open, while -1.5 is still small enough not to disturb the decoder at the start.
         nn.init.zeros_(self.gate.weight)
-        # Bias khởi tạo điều khiển được (robustness nhóm KG): OKG_GATE_BIAS_SUM
         import os as _os
         nn.init.constant_(self.gate.bias,
                           float(_os.environ.get("OKG_GATE_BIAS_SUM", "-1.5")))
 
     def forward(self, H_dec, E_kg, kg_padding_mask=None):
-        """
-        H_dec:           (B, T, d) trang thai decoder (moi vi tri doc lap)
-        E_kg:            (B, N, d) entity embedding tu GraphEncoder
-        kg_padding_mask: (B, N) True o vi tri padding
-        -> (B, T, d) trang thai decoder da bo sung ngu nghia KG
+        """H_dec:           (B, T, d) decoder states
+        E_kg:            (B, N, d) entity embeddings from GraphEncoder
+        kg_padding_mask: (B, N) True at padding positions
+        Returns (B, T, d).
         """
         attn_out, _ = self.cross_attn(
             query=H_dec, key=E_kg, value=E_kg,
             key_padding_mask=kg_padding_mask,
         )
-        attn_out = torch.nan_to_num(attn_out)  # chong NaN khi mask toan True
+        attn_out = torch.nan_to_num(attn_out)  # NaN when everything is masked
         g = torch.sigmoid(self.gate(torch.cat([H_dec, attn_out], dim=-1)))
         return H_dec + g * attn_out
 
 
 def encode_kg_batch(graph_encoder, kg_batch, d_model, device):
-    """
-    Ma hoa list subgraph (moi sample 1 subgraph) -> tensor padded.
-    kg_batch: list cac dict {x, edge_index, edge_type} hoac None, do dai = B.
+    """Encode a list of subgraphs (one per article) into a padded tensor.
+    kg_batch: list of B items, each a dict {x, edge_index, edge_type} or None.
 
-    Tra ve:
-      E_kg:        (B, N_max, d_model)
-      padding_mask: (B, N_max) True o vi tri padding
+    Returns:
+      E_kg:         (B, N_max, d_model)
+      padding_mask: (B, N_max), True at padding positions
     """
     encoded = []
     max_n = 1
@@ -178,11 +155,10 @@ def encode_kg_batch(graph_encoder, kg_batch, d_model, device):
         if e is not None:
             n = e.size(0)
             E_kg[i, :n] = e
-            mask[i, :n] = False  # vi tri that
+            mask[i, :n] = False
         else:
-            # Bai khong co subgraph: giu 1 slot zero KHONG bi mask, tranh
-            # hang key_padding_mask toan True -> softmax tren toan -inf -> NaN.
-            # Attention vao vector 0 -> khong anh huong (ve baseline cho bai do).
+            # An article without a subgraph keeps one unmasked zero slot: masking the whole row
+            # would make the softmax return NaN. Attending to a zero vector has no effect.
             mask[i, 0] = False
 
     return E_kg, mask

@@ -1,24 +1,14 @@
-# ontokg_data_bridge.py
-"""
-Cau noi giua dataset TransMTL va OntoKG.
-Mat xich con thieu de tich hop: tu article_id -> truy van do thi -> kg_batch.
+"""Bridge between the TransMTL dataset and OntoKG: article_id -> subgraph -> kg_batch.
 
-Cach dung trong transmtl/train.py / transmtl/tester.py:
-
-    from transmtl.bridge import OntoKGBridge
-
+Usage:
     bridge = OntoKGBridge(
         d_model=300, enabled=use_ontokg,
         entity_emb_path="data/kge/entity_embeddings.pt",
         entity_idx_path="data/kge/entity_to_idx.json",
     )
-
-    # Trong vong lap batch (dataset da tra them article_ids):
-    kg_batch = bridge.build_kg_batch(article_ids)   # None neu enabled=False
+    kg_batch = bridge.build_kg_batch(article_ids)   # None if enabled=False
     out = model(inp=src, tar=tgt, labels=labels, task="both",
                 training=True, kg_batch=kg_batch)
-
-    # Cuoi chuong trinh:
     bridge.close()
 """
 from pathlib import Path
@@ -32,20 +22,16 @@ except ImportError:
 
 
 class OntoKGBridge:
-    """Truy van subgraph cho ca batch, tra ve kg_batch cho TransMTL."""
+    """Fetch the subgraph of every article in a batch."""
 
     def __init__(self, d_model=300, enabled=True,
                  entity_emb_path=None, entity_idx_path=None):
         self.enabled = enabled
         self.d_model = d_model
         self.retriever = None
-        # ── ĐỐI CHỨNG KG lúc TRAIN (biến môi trường) ─────────────────────
-        # Trả lời câu hỏi: gain của KG đến từ NỘI DUNG tri thức hay chỉ từ
-        # kiến trúc/quy trình train? Đặt trước lệnh train:
-        #   OKG_ABLATE_EMPTY=1   : subgraph rỗng suốt quá trình train (KG tắt).
-        #   OKG_ABLATE_SHUFFLE=1 : GIỮ subgraph nhưng gán SAI bài (KG lệch).
-        #       -> nếu metric vẫn cao như KG đúng => model KHÔNG dùng nội dung
-        #          KG (gain từ kiến trúc); nếu tụt => nội dung KG thực sự quan trọng.
+        # Training-time controls: does the gain come from the knowledge or from the architecture?
+        #   OKG_ABLATE_EMPTY=1   : empty subgraphs during training
+        #   OKG_ABLATE_SHUFFLE=1 : real subgraphs assigned to the wrong articles
         import os as _os
         self._ablate_empty   = _os.environ.get("OKG_ABLATE_EMPTY", "") == "1"
         self._ablate_shuffle = _os.environ.get("OKG_ABLATE_SHUFFLE", "") == "1"
@@ -53,13 +39,11 @@ class OntoKGBridge:
             import random as _r
             self._rng = _r.Random(42)
             print(f"[KG-ABLATE] empty={self._ablate_empty} | shuffle={self._ablate_shuffle} "
-                  f"(đối chứng train-time)")
-        # ── CAN THIỆP ONTOLOGY lúc TRAIN (V1'-V3': train lại với schema khuyết) ──
-        # Dùng CÙNG tên biến môi trường với test-time (module10) để điều kiện
-        # train/test đồng nhất trong một lần chạy:
-        #   OKG_DROP_RELATIONS="relatedTo,..." : xoá LOẠI quan hệ khỏi schema
-        #   OKG_UNTYPE_EDGES=1                 : mọi cạnh về 1 loại (mất schema)
-        #   OKG_NO_EDGES=1                     : bỏ toàn bộ cạnh (chỉ thực thể)
+                  f"(training-time control)")
+        # Ontology ablations. module10 reads the same variables at test time:
+        #   OKG_DROP_RELATIONS="relatedTo,..." : remove these relation types
+        #   OKG_UNTYPE_EDGES=1                 : merge all relation types into one
+        #   OKG_NO_EDGES=1                     : keep the entities, remove all edges
         try:
             from OntoKG.module9_local_retrieval import RELATION_TO_ID as _R2I
         except Exception:
@@ -76,31 +60,28 @@ class OntoKGBridge:
         if not enabled:
             return
 
-        # Doc thang artifact tren dia (Module 4 + 7).
         from OntoKG.module9_local_retrieval import LocalKGRetriever
         if not entity_emb_path or not entity_idx_path:
             raise ValueError(
-                "OntoKGBridge can entity_emb_path + entity_idx_path "
+                "OntoKGBridge needs entity_emb_path + entity_idx_path "
                 "(vd data/kge/entity_embeddings.pt, data/kge/entity_to_idx.json)")
-        # module4_triples.jsonl nam o thu muc data goc = cha cua kge/
+        # module4_triples.jsonl is in the parent folder of kge/
         data_dir = Path(entity_emb_path).resolve().parent.parent
         triples_jsonl = data_dir / "module4_triples.jsonl"
-        # LUU Y: entity embedding la 768 chieu (tu Module 7), GraphEncoder se
-        # chieu 768 -> d_model. Nen retriever giu dim=768.
+        # Entity embeddings have 768 dimensions; GraphEncoder projects them to d_model
         self.retriever = LocalKGRetriever(
             entity_emb_path=entity_emb_path, entity_idx_path=entity_idx_path,
             triples_jsonl=str(triples_jsonl), embedding_dim=768,
         )
 
     def build_kg_batch(self, article_ids: List[str]) -> Optional[List[Optional[Dict[str, Any]]]]:
-        """
-        article_ids: list article_id cua ca batch.
-        Tra ve list subgraph (moi sample 1 phan tu) hoac None neu OntoKG tat.
+        """article_ids: ids of the articles in the batch.
+        Returns one subgraph per article, or None if OntoKG is off.
         """
         if not self.enabled or self.retriever is None:
             return None
 
-        # ĐỐI CHỨNG: KG rỗng suốt train (mô phỏng "không có nội dung KG").
+        # Control: empty graph
         if getattr(self, "_ablate_empty", False):
             return [None] * len(article_ids)
 
@@ -115,15 +96,13 @@ class OntoKGBridge:
             except Exception:
                 kg_batch.append(None)
 
-        # ĐỐI CHỨNG: giữ subgraph nhưng gán SAI bài (hoán vị trong batch).
-        # KG vẫn "có mặt" với cùng thống kê/tải fusion, chỉ sai tương ứng
-        # bài↔đồ thị -> cô lập đóng góp của NỘI DUNG tri thức.
+        # Control: permute the subgraphs within the batch
         if getattr(self, "_ablate_shuffle", False) and len(kg_batch) > 1:
             idx = list(range(len(kg_batch)))
             self._rng.shuffle(idx)
             kg_batch = [kg_batch[i] for i in idx]
 
-        # CAN THIỆP ONTOLOGY lúc train (V1'-V3'): sửa cạnh trên tensor torch.
+        # Ontology ablations, applied to the edges
         if self._iv_drop_ids or self._iv_untype or self._iv_noedge:
             import torch as _t
             for sg in kg_batch:

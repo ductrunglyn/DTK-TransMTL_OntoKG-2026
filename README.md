@@ -1,84 +1,119 @@
-# TransMTL + OntoKG
-
-**Tóm tắt văn bản và trích xuất từ khoá tiếng Việt bằng học đa nhiệm, tăng cường bởi đồ thị tri thức**
+# TransMTL + OntoKG: Vietnamese text summarization and keyphrase extraction with an ontology-grounded knowledge graph
 
 ![Python 3.10](https://img.shields.io/badge/python-3.10-blue)
 ![PyTorch 2.8.0](https://img.shields.io/badge/PyTorch-2.8.0-ee4c2c)
 ![CUDA 12.8](https://img.shields.io/badge/CUDA-12.8-76b900)
 
-Từ một bài báo tiếng Việt, mô hình sinh ra **bản tóm tắt** và **danh sách từ khoá** trong cùng một lần xử lý. Kho mã gồm hai phần:
+## Description
 
-- **TransMTL**: mô hình Transformer đa nhiệm, dùng chung encoder và lớp MMoE, sau đó tách thành nhánh tóm tắt (decoder có cơ chế sao chép) và nhánh từ khoá (CRF).
-- **OntoKG**: quy trình tự động dựng đồ thị tri thức từ chính tập bài báo rồi đưa tri thức đó vào hai nhánh của TransMTL.
+Given a Vietnamese news article, the model produces a **summary** and a **list of keyphrases** in a single pass. This repository contains the code of the paper *Knowledge-Internalizing Multi-Task Learning for Vietnamese Text Summarization and Keyphrase Extraction with an Ontology-Grounded Knowledge Graph*. It has two parts:
 
-Có thể chạy riêng TransMTL (baseline) mà không cần dựng đồ thị tri thức.
+- **TransMTL**: a multi-task Transformer with a shared encoder and an MMoE layer, followed by a summary branch (decoder with a copy mechanism) and a keyphrase branch (CRF).
+- **OntoKG**: a pipeline that builds a knowledge graph automatically from the training articles and feeds this knowledge to both branches of TransMTL.
 
-## Mục lục
+TransMTL can also be run alone, as a baseline, without building the knowledge graph.
 
-1. [Kiến trúc](#1-kiến-trúc)
-2. [Cài đặt](#2-cài-đặt)
-3. [Huấn luyện và đánh giá](#3-huấn-luyện-và-đánh-giá)
-4. [Cấu hình](#4-cấu-hình)
-5. [Chạy lại các thí nghiệm](#5-chạy-lại-các-thí-nghiệm)
-6. [Cấu trúc mã nguồn](#6-cấu-trúc-mã-nguồn)
-7. [Xử lý sự cố](#7-xử-lý-sự-cố)
+## Contents
 
-## 1. Kiến trúc
+1. [Dataset information](#dataset-information)
+2. [Code information](#code-information)
+3. [Requirements](#requirements)
+4. [Installation](#installation)
+5. [Usage instructions](#usage-instructions)
+6. [Configuration](#configuration)
+7. [Reproducing the experiments](#reproducing-the-experiments)
+8. [Methodology](#methodology)
+9. [Troubleshooting](#troubleshooting)
+10. [Citation](#citation)
+11. [License and contributing](#license-and-contributing)
 
-```mermaid
-flowchart LR
-    CSV[("Tập bài báo<br/>(CSV)")]
-    CSV --> E1["Module 1–3<br/>Tìm và liên kết<br/>thực thể"]
-    E1 --> E2["Module 4–6<br/>Trích quan hệ,<br/>dựng đồ thị"]
-    E2 --> E3["Module 7<br/>Embedding<br/>thực thể"]
-    E3 --> GE["GraphEncoder<br/>R-GCN × 2<br/>+ GATv2"]
+## Dataset information
 
-    CSV --> ENC["Encoder × 4"]
-    ENC --> MMOE["MMoE"]
-    MMOE --> DEC["Decoder × 4<br/>+ sao chép"]
-    MMOE --> CRF["CRF"]
-    GE -- "gated fusion" --> DEC
-    GE -- "gated fusion" --> CRF
-    DEC --> SUM(["Tóm tắt"])
-    CRF --> KEY(["Từ khoá"])
+**Download:** [Google Drive folder with the data of the paper](https://drive.google.com/drive/folders/1crU4gcElwFOpH0EFTAT-8VbaEEbtGVMd?usp=sharing) (the commands are in [Data](#data)).
 
-    classDef kg fill:#e8f4ea,stroke:#4b8b5a,color:#1b1b1b
-    classDef mtl fill:#e8eefb,stroke:#4a6fb5,color:#1b1b1b
-    class E1,E2,E3,GE kg
-    class ENC,MMOE,DEC,CRF mtl
+The corpus contains 32,521 Vietnamese news articles collected by the authors from online newspapers. Each article comes with a reference summary and reference keyphrases.
+
+| File on Google Drive | Articles | Use |
+|---|---:|---|
+| `VN-News-Full.csv` | 32,521 | whole corpus |
+| `data_split/train.csv` | 19,513 | training |
+| `data_split/val.csv` | 6,504 | validation |
+| `data_split/test.csv` | 6,504 | test |
+| `data_split/trainval.csv` | 26,017 | training + validation, used to build the knowledge graph |
+
+The files are UTF-8 CSV files with one article per row. The code reads these columns:
+
+| Column | Content | Example |
+|---|---|---|
+| `title` | Title | `Lịch thi lớp 10 của 63 tỉnh, thành` |
+| `summary` | Reference summary | `Lịch thi lớp 10 đã được công bố...` |
+| `content` | Article text | `Hầu hết địa phương tổ chức thi...` |
+| `publish_time` | Publication date (missing for 1,246 articles; several date formats) | `2025-05-20` |
+| `topic` | List of topic labels | `['con_nguoi', 'giao_duc']` |
+| `cleaned_keywords` | Reference keyphrases, separated by commas | `lịch thi, tuyển sinh lớp 10` |
+| `article_id` | Article identifier, only in `data_split/` | `art_000123` |
+
+- The other columns (`keywords`, `keywords_list`, `removed_keywords`) are earlier stages of the keyphrase cleaning and are not used.
+- The topic labels mean: `con_nguoi` people, `khoa_hoc` science, `kinh_te` economy, `giao_duc` education, `chinh_tri` politics, `y_te` health, `moi_truong` environment.
+- On average an article has 662 words, a summary 31 words, and there are 4.2 keyphrases per article (words separated by spaces).
+
+**Terms of use.** The article texts belong to the newspapers that published them. The data are provided for research and for checking the results of the paper, and may not be redistributed.
+
+## Code information
+
+```
+main.py                             Single entry point
+conf.py                             Hyper-parameters
+pipeline_config.py                  Paths and OntoKG settings
+split_dataset.py                    Train/validation/test split
+
+transmtl/
+├── model.py                        Encoder, MMoE, decoder with copying, CRF
+├── fusion.py                       GraphEncoder and gated fusion blocks
+├── bridge.py                       Subgraph of each article during training
+├── data.py, preprocessing.py       Dataset, BPE, BIOES labels, fastText embeddings
+├── train.py, losses.py             Multi-task training (PCGrad), losses
+└── tester.py, evaluation.py        Beam search, ROUGE, keyphrase F1
+
+OntoKG/
+├── module1_preprocess.py           Cleaning, sentence and word segmentation
+├── module2_ner_concept.py          Named entities and concepts
+├── module3_entity_linking.py       Entity linking (Wikidata, aliases, PhoBERT)
+├── module4_relation_extraction.py  Relation extraction
+├── module5_kg_construction.py      Graph construction
+├── module6_ontology_learning.py    Ontology learning (UMAP + HDBSCAN)
+├── module7_kge_training.py         Entity embeddings
+├── module9_local_retrieval.py      Subgraph retrieval from files
+├── module10_online_inference.py    Subgraph of a new article at test time
+├── benchmark_*.py                  Evaluation of the knowledge layer
+├── bootstrap_significance.py       Paired bootstrap test
+└── anova_robustness.py             ANOVA of the robustness study
 ```
 
-*Xanh lá: OntoKG và phần mã hoá đồ thị. Xanh dương: TransMTL.*
+## Requirements
 
-- **Đồ thị tri thức** gồm các thực thể nối với nhau bằng 9 loại quan hệ. Mỗi thực thể được biểu diễn bằng embedding PhoBERT 768 chiều.
-- **Fusion** đặt riêng cho từng nhánh. Ở nhánh từ khoá, khối fusion không truyền gradient về encoder dùng chung, để tránh ảnh hưởng xấu đến nhánh tóm tắt.
-- **Không cần cơ sở dữ liệu đồ thị.** Đồ thị được đọc trực tiếp từ tệp và lập chỉ mục trong RAM.
-
-## 2. Cài đặt
-
-### Yêu cầu hệ thống
-
-| Thành phần | Yêu cầu |
+| Component | Requirement |
 |---|---|
-| Hệ điều hành | Linux (đã kiểm thử trên Ubuntu 24.04) |
-| GPU | NVIDIA, nên có từ 16 GB VRAM (khi huấn luyện dùng tối đa 11,8 GB) |
-| Driver NVIDIA | Hỗ trợ CUDA 12.8 trở lên: chạy `nvidia-smi` và xem mục `CUDA Version` |
-| RAM | Đã kiểm thử trên máy 64 GB |
-| Đĩa trống | Khoảng 8 GB cho thư viện và 12 GB cho FastText; thêm khoảng 60 GB nếu dựng đồ thị từ 26.000 bài |
-| Công cụ | `git`, `wget`, [Miniconda](https://docs.conda.io/en/latest/miniconda.html), trình biên dịch C++ (Ubuntu: `sudo apt install build-essential`) |
+| Operating system | Linux (tested on Ubuntu 24.04) |
+| Python | 3.10; package versions are pinned in [`requirements.txt`](requirements.txt) |
+| GPU | NVIDIA, 16 GB of memory or more recommended (training uses up to 11.8 GB) |
+| NVIDIA driver | Support for CUDA 12.8 or later: run `nvidia-smi` and read `CUDA Version` |
+| RAM | Tested with 64 GB |
+| Free disk space | About 8 GB for the packages and 12 GB for fastText, plus about 60 GB to build the graph from 26,000 articles |
+| Tools | `git`, `wget`, [Miniconda](https://docs.conda.io/en/latest/miniconda.html), a C++ compiler (Ubuntu: `sudo apt install build-essential`) |
 
-Cần chuẩn bị gì tuỳ vào phần muốn chạy:
+## Installation
 
-| Bước | Baseline TransMTL | TransMTL + OntoKG |
+| Step | TransMTL baseline | TransMTL + OntoKG |
 |---|:---:|:---:|
-| [2.1. Mã nguồn và môi trường](#21-mã-nguồn-và-môi-trường) | ✔ | ✔ |
-| [2.2. Vector FastText](#22-vector-fasttext) | ✔ | ✔ |
-| [2.3. Quyền tải PhoBERT](#23-quyền-tải-phobert) | | ✔ |
-| [2.4. Khai báo liên hệ với Wikidata](#24-khai-báo-liên-hệ-với-wikidata) | | ✔ |
-| [2.5. Dữ liệu](#25-dữ-liệu) | ✔ | ✔ |
-| [2.6. Chạy thử toàn bộ quy trình](#26-chạy-thử-toàn-bộ-quy-trình) | | ✔ |
+| [Code and environment](#code-and-environment) | ✔ | ✔ |
+| [fastText vectors](#fasttext-vectors) | ✔ | ✔ |
+| [Data](#data) | ✔ | ✔ |
+| [PhoBERT access](#phobert-access) | | ✔ |
+| [Wikidata contact](#wikidata-contact) | | ✔ |
+| [Trial run](#trial-run) | | ✔ |
 
-### 2.1. Mã nguồn và môi trường
+### Code and environment
 
 ```bash
 git clone https://github.com/ductrunglyn/DTK-TransMTL_OntoKG-2026.git
@@ -89,9 +124,9 @@ conda activate transmtl
 pip install -r requirements.txt
 ```
 
-Mọi lệnh trong tài liệu này đều chạy từ thư mục gốc của repo.
+Run every command in this document from the root folder of the repository.
 
-**Kiểm tra cài đặt.** Đoạn lệnh dưới đây tạo 200 bài báo giả và chạy trọn quy trình baseline trong 1 epoch, mất chưa đến một phút. Bước này chưa cần FastText, PhoBERT hay dữ liệu thật.
+**Check the installation.** The commands below create 200 artificial articles and run the whole baseline pipeline for one epoch, in less than a minute. They need neither fastText, PhoBERT nor the real data.
 
 ```bash
 mkdir -p smoke_test
@@ -121,15 +156,15 @@ RAW_DATA_CSV=smoke_test/sample.csv SPLIT_DIR=smoke_test/split \
     python main.py --no-ontokg --epochs 1 --save-path smoke_test/model.pt
 ```
 
-Cài đặt thành công khi cuối màn hình hiện `PIPELINE HOÀN TẤT` và có tệp `smoke_test/model_test_results.txt`. Điểm số trong tệp này không có ý nghĩa. Thông báo `Khong tim thay file vector` là bình thường nếu chưa làm bước 2.2. Xong thì xoá thư mục thử:
+The installation works if the output ends with `PIPELINE FINISHED` and the file `smoke_test/model_test_results.txt` exists. The scores in this file have no meaning. The message `Vector file not found` is expected if the fastText vectors have not been downloaded yet. Remove the test folder afterwards:
 
 ```bash
 rm -rf smoke_test
 ```
 
-### 2.2. Vector FastText
+### fastText vectors
 
-Mô hình khởi tạo embedding từ vector FastText tiếng Việt `cc.vi.300.bin` (tải về 4,5 GB, giải nén thành 7,2 GB):
+The embeddings are initialized with the Vietnamese fastText vectors `cc.vi.300.bin` (4.5 GB to download, 7.2 GB unpacked):
 
 ```bash
 mkdir -p word_embedding_pretrain
@@ -137,21 +172,48 @@ wget -c -P word_embedding_pretrain https://dl.fbaipublicfiles.com/fasttext/vecto
 gunzip word_embedding_pretrain/cc.vi.300.bin.gz
 ```
 
-Kết quả phải là tệp `word_embedding_pretrain/cc.vi.300.bin`. Nếu thiếu tệp này, chương trình không dừng mà khởi tạo embedding ngẫu nhiên, và chất lượng sẽ thấp hơn.
+The result must be the file `word_embedding_pretrain/cc.vi.300.bin`. Without this file the program does not stop: it initializes the embeddings at random, and the quality is lower.
 
-### 2.3. Quyền tải PhoBERT
+### Data
 
-*Chỉ cần khi dùng OntoKG.* [`vinai/phobert-base-v2`](https://huggingface.co/vinai/phobert-base-v2) yêu cầu đăng nhập và đồng ý điều khoản trên Hugging Face:
+Download the [Google Drive folder](https://drive.google.com/drive/folders/1crU4gcElwFOpH0EFTAT-8VbaEEbtGVMd?usp=sharing) and move the files to the places where the code expects them:
 
-1. Đăng nhập Hugging Face, mở [trang mô hình](https://huggingface.co/vinai/phobert-base-v2) và bấm đồng ý điều khoản.
-2. Tạo token có quyền đọc tại [trang quản lý token](https://huggingface.co/settings/tokens).
-3. Đăng nhập trên máy, dán token khi được hỏi:
+```bash
+pip install gdown
+gdown --folder "https://drive.google.com/drive/folders/1crU4gcElwFOpH0EFTAT-8VbaEEbtGVMd?usp=sharing"
+
+mkdir -p data data_split
+mv "Data VN-News/VN-News-Full.csv" data/tintuc_gen_final.csv
+mv "Data VN-News/data_split/"*.csv data_split/
+```
+
+If `gdown` is refused by Google Drive, download the folder in a browser and move the files in the same way.
+
+`data_split/` already holds the split of the paper. `python main.py --stage split` creates the same files again from `data/tintuc_gen_final.csv`.
+
+**Using your own data.** Put a CSV file with the columns `title`, `summary`, `content`, `publish_time`, `topic` and `cleaned_keywords` at `data/tintuc_gen_final.csv`, then run `python main.py --stage split`. The column `article_id` is optional; it is generated when missing and must be unique when present. Check the file first:
+
+```bash
+python -c "
+import pandas as pd
+df = pd.read_csv('data/tintuc_gen_final.csv')
+need = ['title', 'summary', 'content', 'publish_time', 'topic', 'cleaned_keywords']
+print(len(df), 'articles; missing columns:', [c for c in need if c not in df.columns])"
+```
+
+### PhoBERT access
+
+*Only for OntoKG.* [`vinai/phobert-base-v2`](https://huggingface.co/vinai/phobert-base-v2) requires a Hugging Face account and acceptance of its terms:
+
+1. Log in to Hugging Face, open the [model page](https://huggingface.co/vinai/phobert-base-v2) and accept the terms.
+2. Create a token with read access on the [token page](https://huggingface.co/settings/tokens).
+3. Log in on your computer and paste the token when asked:
 
 ```bash
 hf auth login
 ```
 
-Kiểm tra quyền trước khi dựng đồ thị. Lệnh sau phải in `PhoBERT OK`:
+Check the access before building the graph. This command must print `PhoBERT OK`:
 
 ```bash
 python -c "
@@ -162,17 +224,17 @@ AutoModel.from_pretrained(name)
 print('PhoBERT OK')"
 ```
 
-### 2.4. Khai báo liên hệ với Wikidata
+### Wikidata contact
 
-*Chỉ cần khi dùng OntoKG.* Module 3 tra tên người, địa danh và tổ chức trên Wikidata. Wikimedia, đơn vị vận hành Wikidata, [giới hạn](https://www.mediawiki.org/wiki/Wikimedia_APIs/Rate_limits) 10 yêu cầu mỗi phút với chương trình không khai báo thông tin liên hệ, và 200 yêu cầu mỗi phút với chương trình có khai báo. Hãy khai báo email hoặc địa chỉ trang web của bạn:
+*Only for OntoKG.* Module 3 looks up people, places and organizations on Wikidata. Wikimedia, which runs Wikidata, [limits](https://www.mediawiki.org/wiki/Wikimedia_APIs/Rate_limits) programs without contact information to 10 requests per minute, and programs with contact information to 200 requests per minute. Declare your email address or website:
 
 ```bash
-export WIKIDATA_CONTACT="email hoặc trang web của bạn"
+export WIKIDATA_CONTACT="your email address or website"
 ```
 
-Thông tin này chỉ được gửi kèm các yêu cầu tới Wikidata. Biến có hiệu lực trong terminal đang mở; khi mở terminal mới, hãy đặt lại.
+It is sent only with the requests to Wikidata. The variable is valid in the current terminal; set it again in a new one.
 
-Kiểm tra bằng cách tra thử 20 địa danh:
+Check it by looking up 20 places:
 
 ```bash
 python - <<'EOF'
@@ -187,38 +249,15 @@ names = ["Hà Nội", "Đà Nẵng", "Hải Phòng", "Cần Thơ", "Huế",
 linker = WikidataLinker()
 linker._cache = {}
 found = sum(linker.lookup(name, "LOC") is not None for name in names)
-print(f"Tìm thấy {found}/{len(names)} địa danh")
+print(f"Found {found}/{len(names)} places")
 EOF
 ```
 
-Kết quả phải là 20/20 sau khoảng 15 giây, không kèm cảnh báo nào. Nếu có cảnh báo `Chưa khai báo WIKIDATA_CONTACT` hoặc `HTTP 429`, thông tin liên hệ chưa được chấp nhận: chương trình vẫn tự chờ và tra đủ, nhưng chậm hơn nhiều lần.
+The result must be 20/20 after about 15 seconds, without warnings. If `WIKIDATA_CONTACT is not set` or `HTTP 429` appears, the contact information was not accepted: the program still waits and completes the lookup, but many times more slowly.
 
-### 2.5. Dữ liệu
+### Trial run
 
-Bộ dữ liệu không đi kèm repo. Hãy chuẩn bị một tệp CSV mã hoá UTF-8, mỗi dòng là một bài báo, và đặt tại `data/tintuc_gen_final.csv`:
-
-| Cột | Nội dung | Ví dụ |
-|---|---|---|
-| `title` | Tiêu đề | `Lịch thi lớp 10 của 63 tỉnh, thành` |
-| `summary` | Tóm tắt tham chiếu | `Lịch thi lớp 10 đã được công bố...` |
-| `content` | Nội dung bài | `Hầu hết địa phương tổ chức thi...` |
-| `publish_time` | Ngày đăng | `2025-05-20` |
-| `topic` | Danh sách chủ đề | `['con_nguoi', 'giao_duc']` |
-| `cleaned_keywords` | Từ khoá, cách nhau bằng dấu phẩy | `lịch thi, tuyển sinh lớp 10` |
-
-Có thể thêm cột `article_id` chứa mã bài, mỗi bài một mã khác nhau; nếu không có, mã được tự sinh. Các cột khác được bỏ qua. Kiểm tra tệp trước khi chạy:
-
-```bash
-python -c "
-import pandas as pd
-df = pd.read_csv('data/tintuc_gen_final.csv')
-need = ['title', 'summary', 'content', 'publish_time', 'topic', 'cleaned_keywords']
-print(len(df), 'bài; cột còn thiếu:', [c for c in need if c not in df.columns])"
-```
-
-### 2.6. Chạy thử toàn bộ quy trình
-
-*Chỉ cần khi dùng OntoKG.* Dựng đồ thị từ toàn bộ dữ liệu mất hơn một ngày, nên hãy chạy thử trước với 100 bài. Lệnh sau chạy cả bốn bước (chia dữ liệu, dựng đồ thị, huấn luyện 1 epoch, đánh giá) trong thư mục `trial/` riêng, mất khoảng 20 phút, phần lớn là thời gian tra Wikidata:
+*Only for OntoKG.* Building the graph from the whole corpus takes more than a day, so try it with 100 articles first. The commands below run all four stages (split, graph construction, one training epoch, test) in a separate folder `trial/`. This takes about 20 minutes, mostly for Wikidata:
 
 ```bash
 mkdir -p trial
@@ -232,17 +271,13 @@ OKG_DATA_DIR=trial/kg OKG_UMAP_COMPONENTS=5 \
     python main.py --epochs 1 --save-path trial/model.pt
 ```
 
-Lần chạy thử đạt khi cuối màn hình hiện `PIPELINE HOÀN TẤT` và không có thông báo `Khong tim thay file vector` (nếu có, xem lại bước 2.2). Điểm số của lần chạy này không có ý nghĩa. Xong thì xoá thư mục thử bằng `rm -rf trial`.
+The trial run is successful if the output ends with `PIPELINE FINISHED` and does not contain `Vector file not found` (otherwise go back to [fastText vectors](#fasttext-vectors)). The scores of this run have no meaning. Remove the folder afterwards with `rm -rf trial`.
 
-## 3. Huấn luyện và đánh giá
+## Usage instructions
 
-Mọi bước đều chạy qua `main.py`. Trước tiên, chia dữ liệu thành train/val/test theo tỉ lệ 60/20/20 (chỉ làm một lần):
+Every stage is started with `main.py`. The commands below assume that `data_split/` exists, either downloaded (see [Data](#data)) or created with `python main.py --stage split`.
 
-```bash
-python main.py --stage split
-```
-
-### 3.1. Baseline TransMTL
+### TransMTL baseline
 
 ```bash
 python main.py --stage train --no-ontokg --epochs 150 \
@@ -250,131 +285,131 @@ python main.py --stage train --no-ontokg --epochs 150 \
 python main.py --stage test --no-ontokg --save-path Results_Score/baseline.pt
 ```
 
-### 3.2. TransMTL + OntoKG
+### TransMTL + OntoKG
 
-**Bước 1. Dựng đồ thị tri thức.** Chỉ làm một lần. Bước này cần Internet để tải mô hình từ Hugging Face và tra Wikidata. Hãy hoàn thành bước 2.3 và 2.4 trước:
+**Step 1. Build the knowledge graph.** This is done once. It needs Internet access to download models from Hugging Face and to query Wikidata. Complete [PhoBERT access](#phobert-access) and [Wikidata contact](#wikidata-contact) first:
 
 ```bash
 python main.py --stage ontokg
 ```
 
-**Bước 2. Huấn luyện toàn bộ mô hình.**
+**Step 2. Train the whole model.**
 
 ```bash
 python main.py --stage train --use-ontokg --epochs 150 \
     --save-path Results_Score/full.pt
 ```
 
-**Bước 3. Tinh chỉnh nhánh từ khoá**, giữ nguyên phần còn lại của mô hình.
+**Step 3. Fine-tune the keyphrase branch** and keep the rest of the model fixed.
 
 ```bash
 python main.py --stage train --use-ontokg --epochs 30 \
     --finetune-from Results_Score/full_sumbest.pt --save-path Results_Score/full_v2.pt
 ```
 
-**Bước 4. Đánh giá.**
+**Step 4. Test.**
 
 ```bash
 python main.py --stage test --use-ontokg --save-path Results_Score/full_v2.pt
 ```
 
-### 3.3. Thời gian tham khảo
+### Running time
 
-Ước tính từ các lần chạy thực tế trên một GPU RTX 5090 với 32.521 bài báo (26.017 bài train + val):
+Estimated from real runs on one RTX 5090 GPU with 32,521 articles (26,017 for training + validation):
 
-| Bước | Thời gian | VRAM tối đa |
+| Stage | Time | Peak GPU memory |
 |---|---|---|
-| Dựng đồ thị, Module 1–2 | khoảng 3 giờ | |
-| Dựng đồ thị, Module 3 | khoảng 31 giờ ở lần chạy đầu | |
-| Dựng đồ thị, Module 4–7 | khoảng 20 phút | |
-| Huấn luyện baseline, 150 epoch | 9 giờ | 10,9 GB |
-| Huấn luyện TransMTL + OntoKG, 150 epoch | 13,5 giờ | 11,8 GB |
-| Tinh chỉnh nhánh từ khoá, 30 epoch | khoảng 2,5 giờ | 4,5 GB |
-| Kiểm thử lần đầu trên 6.504 bài test | khoảng 50 phút | |
+| Graph construction, modules 1–2 | about 3 hours | |
+| Graph construction, module 3 | about 31 hours in the first run | |
+| Graph construction, modules 4–7 | about 20 minutes | |
+| Baseline training, 150 epochs | 9 hours | 10.9 GB |
+| TransMTL + OntoKG training, 150 epochs | 13.5 hours | 11.8 GB |
+| Fine-tuning of the keyphrase branch, 30 epochs | about 2.5 hours | 4.5 GB |
+| First test on 6,504 articles | about 50 minutes | |
 
-Module 3 lâu vì phải gửi khoảng 318.000 yêu cầu tới Wikidata, mỗi yêu cầu cách nhau 0,35 giây. Kết quả tra được lưu vào `data/wikidata_cache.json`, nên các lần chạy sau không phải tra lại. Tương tự, lần kiểm thử đầu phải trích thực thể cho từng bài test, các lần sau dùng lại `data/test_sg_cache.pkl`.
+Module 3 is slow because it sends about 318,000 requests to Wikidata, 0.35 seconds apart. The answers are kept in `data/wikidata_cache.json`, so later runs do not repeat them. In the same way, the first test run extracts the entities of every test article, and later runs reuse `data/test_sg_cache.pkl`.
 
-### 3.4. Tệp kết quả
+### Output files
 
-Với `--save-path Results_Score/full.pt`, các tệp sau được tạo cạnh nhau:
+With `--save-path Results_Score/full.pt`, these files are written next to each other:
 
-| Tệp | Nội dung |
+| File | Content |
 |---|---|
-| `full.pt` | Checkpoint có điểm tổng hợp tốt nhất trên tập val |
-| `full_sumbest.pt` | Checkpoint có ROUGE-1 tốt nhất trên tập val (chỉ có khi dùng OntoKG) |
-| `full_train.log` | Nhật ký huấn luyện |
-| `full_test_results.txt` | ROUGE-1/2/L và Precision/Recall/F1 của từ khoá trên tập test |
+| `full.pt` | Checkpoint with the best combined score on the validation set |
+| `full_sumbest.pt` | Checkpoint with the best validation ROUGE-1 (only with OntoKG) |
+| `full_train.log` | Training log |
+| `full_test_results.txt` | ROUGE-1/2/L and keyphrase precision/recall/F1 on the test set |
 
-### 3.5. Tuỳ chọn của `main.py`
+### Options of `main.py`
 
-| Tuỳ chọn | Ý nghĩa | Mặc định |
+| Option | Meaning | Default |
 |---|---|---|
-| `--stage` | `split`, `ontokg`, `train`, `test` hoặc `all` (chạy lần lượt cả bốn) | `all` |
-| `--use-ontokg` / `--no-ontokg` | Bật hoặc tắt đồ thị tri thức | bật |
-| `--save-path` | Nơi lưu checkpoint | `Results_Score/BestModel.pt` |
-| `--epochs` | Số epoch tối đa; dừng sớm nếu 25 epoch liền không cải thiện | `100` |
-| `--finetune-from` | Nạp checkpoint, chỉ huấn luyện nhánh từ khoá | |
-| `--no-save-sumbest` | Không lưu checkpoint `_sumbest.pt` | |
-| `--skip-existing` | Bỏ qua bước chia dữ liệu và các module OntoKG đã có tệp đầu ra | |
-| `--test-mode` | `offline`: đồ thị chỉ đọc; `online`: bổ sung thực thể mới của bài test vào bộ nhớ; `static`: tra theo mã bài, chỉ dùng cho bài đã có trong đồ thị | `offline` |
-| `--beam-size`, `--len-penalty` | Tham số beam search khi test | `3`, `0.6` |
-| `--dump-preds` | Ghi dự đoán từng bài ra tệp `.pkl` | |
+| `--stage` | `split`, `ontokg`, `train`, `test` or `all` (the four stages in order) | `all` |
+| `--use-ontokg` / `--no-ontokg` | Use the knowledge graph or not | on |
+| `--save-path` | Path of the checkpoint | `Results_Score/BestModel.pt` |
+| `--epochs` | Maximum number of epochs; training stops after 25 epochs without improvement | `100` |
+| `--finetune-from` | Load a checkpoint and train the keyphrase branch only | |
+| `--no-save-sumbest` | Do not save the `_sumbest.pt` checkpoint | |
+| `--skip-existing` | Skip the split and the OntoKG modules whose output exists | |
+| `--test-mode` | `offline`: the graph is read-only; `online`: new entities of the test article are added in memory; `static`: look up by article ID, only for articles that are already in the graph | `offline` |
+| `--beam-size`, `--len-penalty` | Beam search settings at test time | `3`, `0.6` |
+| `--dump-preds` | Write the predictions of every article to a `.pkl` file | |
 
-## 4. Cấu hình
+## Configuration
 
-### 4.1. Đường dẫn
+### Paths
 
-Mặc định, mọi đường dẫn đều nằm trong thư mục repo. Muốn để tệp ở nơi khác, đặt biến môi trường trước khi chạy hoặc sửa giá trị mặc định trong [`pipeline_config.py`](pipeline_config.py):
+By default all paths are inside the repository. To use other places, set an environment variable or edit the default value in [`pipeline_config.py`](pipeline_config.py):
 
-| Biến môi trường | Mặc định | Nội dung |
+| Environment variable | Default | Content |
 |---|---|---|
-| `RAW_DATA_CSV` | `./data/tintuc_gen_final.csv` | CSV gốc |
-| `PRETRAINED_VEC` | `./word_embedding_pretrain/cc.vi.300.bin` | Vector FastText |
-| `SPLIT_DIR` | `./data_split` | Dữ liệu đã chia |
-| `OKG_DATA_DIR` | `./data` | Đồ thị tri thức và các tệp trung gian |
-| `SAVE_DIR` | `./Results_Score` | Kết quả khi không truyền `--save-path` |
+| `RAW_DATA_CSV` | `./data/tintuc_gen_final.csv` | Raw CSV file |
+| `PRETRAINED_VEC` | `./word_embedding_pretrain/cc.vi.300.bin` | fastText vectors |
+| `SPLIT_DIR` | `./data_split` | Split data |
+| `OKG_DATA_DIR` | `./data` | Knowledge graph and intermediate files |
+| `SAVE_DIR` | `./Results_Score` | Results when `--save-path` is not given |
 
 ```bash
-export RAW_DATA_CSV=/duong/dan/tin_tuc.csv
-export PRETRAINED_VEC=/duong/dan/cc.vi.300.bin
+export RAW_DATA_CSV=/path/to/news.csv
+export PRETRAINED_VEC=/path/to/cc.vi.300.bin
 ```
 
-Từ vựng BPE được lưu ở `vocab_subword/` và tự dựng lại khi dữ liệu thay đổi. Các script `OntoKG/benchmark_*.py` và `OntoKG/anova_robustness.py` luôn dùng thư mục mặc định.
+The BPE vocabulary is stored in `vocab_subword/` and is rebuilt when the data change. The scripts `OntoKG/benchmark_*.py` and `OntoKG/anova_robustness.py` always use the default folders.
 
-### 4.2. Siêu tham số
+### Hyper-parameters
 
-Siêu tham số nằm trong [`conf.py`](conf.py), ví dụ `BATCH_SIZE`, `LR_BASE`, `LEN_IN`. Các giá trị dưới đây còn đổi được bằng biến môi trường; khi đó phải đặt **giống nhau ở cả lúc train và test**:
+The hyper-parameters are in [`conf.py`](conf.py), for example `BATCH_SIZE`, `LR_BASE` and `LEN_IN`. The values below can also be set with environment variables; use **the same values for training and testing**:
 
-| Biến môi trường | Mặc định | Ý nghĩa |
+| Environment variable | Default | Meaning |
 |---|---|---|
-| `TM_NUM_LAYER` | `4` | Số lớp encoder và decoder |
-| `TM_NUM_HEADS` | `6` | Số đầu attention |
-| `TM_DFF` | `1024` | Kích thước lớp feed-forward |
+| `TM_NUM_LAYER` | `4` | Encoder and decoder layers |
+| `TM_NUM_HEADS` | `6` | Attention heads |
+| `TM_DFF` | `1024` | Size of the feed-forward layer |
 | `TM_DROPOUT` | `0.3` | Dropout |
-| `TM_MMOE_EXPERTS` | `4` | Số expert của MMoE |
-| `TM_MMOE_DROPOUT` | `0.0` | Dropout của MMoE |
-| `TM_MMOE_TEMP` | `2.0` | Nhiệt độ cổng MMoE |
-| `TM_MMOE_LAMBDA` | `0.0` | Trọng số entropy của cổng MMoE |
-| `TM_SEED` | `42` | Seed huấn luyện |
-| `OKG_GATE_BIAS_KEY`, `OKG_GATE_BIAS_SUM` | `-3.0`, `-1.5` | Độ mở ban đầu của cổng fusion ở nhánh từ khoá, nhánh tóm tắt |
-| `OKG_KG_LR_MULT` | `0.5` | Hệ số learning rate của phần đồ thị |
+| `TM_MMOE_EXPERTS` | `4` | MMoE experts |
+| `TM_MMOE_DROPOUT` | `0.0` | MMoE dropout |
+| `TM_MMOE_TEMP` | `2.0` | Temperature of the MMoE gates |
+| `TM_MMOE_LAMBDA` | `0.0` | Weight of the MMoE gate entropy |
+| `TM_SEED` | `42` | Training seed |
+| `OKG_GATE_BIAS_KEY`, `OKG_GATE_BIAS_SUM` | `-3.0`, `-1.5` | Initial opening of the fusion gate in the keyphrase and summary branches |
+| `OKG_KG_LR_MULT` | `0.5` | Learning-rate factor of the graph layers |
 
-### 4.3. Tuỳ chọn khi dựng đồ thị
+### Options for building the graph
 
-| Biến môi trường | Mặc định | Ý nghĩa |
+| Environment variable | Default | Meaning |
 |---|---|---|
-| `WIKIDATA_CONTACT` | (trống) | Email hoặc trang web gửi kèm yêu cầu tới Wikidata, xem [bước 2.4](#24-khai-báo-liên-hệ-với-wikidata) |
-| `OKG_UMAP_COMPONENTS` | `50` | Số chiều UMAP ở Module 6; đặt `5` khi chỉ có vài trăm bài |
-| `OKG_COMBINE_ALPHA` | `0.0` | Tỉ lệ trộn embedding TransE vào embedding PhoBERT; `0.0` là chỉ dùng PhoBERT |
-| `OKG_ALIAS_JSON` | `OntoKG/aliases.json` nếu có | Tệp JSON khai báo tên gọi khác của thực thể, dạng `{"Hà Nội": ["HN", "Thủ đô Hà Nội"]}`; không bắt buộc |
+| `WIKIDATA_CONTACT` | (empty) | Email address or website sent with the requests to Wikidata, see [Wikidata contact](#wikidata-contact) |
+| `OKG_UMAP_COMPONENTS` | `50` | UMAP dimensions in module 6; use `5` with only a few hundred articles |
+| `OKG_COMBINE_ALPHA` | `0.0` | Share of the TransE embedding mixed with the PhoBERT embedding; `0.0` means PhoBERT only |
+| `OKG_ALIAS_JSON` | `OntoKG/aliases.json` if it exists | Optional JSON file with other names of entities, such as `{"Hà Nội": ["HN", "Thủ đô Hà Nội"]}` |
 
-## 5. Chạy lại các thí nghiệm
+## Reproducing the experiments
 
-Các thí nghiệm điều khiển bằng biến môi trường đặt trước lệnh và cần đồ thị đã dựng ở mục 3.2.
+The experiments are controlled by environment variables placed before the command. They need the graph built in [TransMTL + OntoKG](#transmtl--ontokg).
 
-### 5.1. So sánh với baseline và kiểm định thống kê
+### Comparison with the baseline
 
-Kiểm định paired bootstrap trên cùng tập test:
+Paired bootstrap test on the same test set:
 
 ```bash
 python main.py --stage test --use-ontokg --save-path Results_Score/full_v2.pt \
@@ -386,38 +421,38 @@ python OntoKG/bootstrap_significance.py \
     --name-a Full --name-b Baseline --n-boot 10000
 ```
 
-### 5.2. Huấn luyện lại với tri thức bị thay đổi
+### Retraining with modified knowledge
 
-Mỗi dòng là một thí nghiệm, tách đóng góp của nội dung tri thức khỏi đóng góp của kiến trúc:
+Each row is one experiment. Together they separate the contribution of the knowledge from that of the architecture:
 
-| Thí nghiệm | Biến khi train | Biến khi test |
+| Experiment | Variable for training | Variable for testing |
 |---|---|---|
-| Đồ thị rỗng | `OKG_ABLATE_EMPTY=1` | `OKG_EMPTY_SUBGRAPH=1` |
-| Tri thức gán sai bài | `OKG_ABLATE_SHUFFLE=1` | (không đặt) |
-| Chỉ giữ thực thể, bỏ mọi quan hệ | `OKG_NO_EDGES=1` | `OKG_NO_EDGES=1` |
-| Bỏ phân loại quan hệ | `OKG_UNTYPE_EDGES=1` | `OKG_UNTYPE_EDGES=1` |
-| Bỏ một loại quan hệ | `OKG_DROP_RELATIONS=relatedTo` | `OKG_DROP_RELATIONS=relatedTo` |
+| Empty graph | `OKG_ABLATE_EMPTY=1` | `OKG_EMPTY_SUBGRAPH=1` |
+| Knowledge assigned to the wrong articles | `OKG_ABLATE_SHUFFLE=1` | (not set) |
+| Entities only, no relations | `OKG_NO_EDGES=1` | `OKG_NO_EDGES=1` |
+| Relations without types | `OKG_UNTYPE_EDGES=1` | `OKG_UNTYPE_EDGES=1` |
+| Without one relation type | `OKG_DROP_RELATIONS=relatedTo` | `OKG_DROP_RELATIONS=relatedTo` |
 
 ```bash
-# Ví dụ: chỉ giữ thực thể, bỏ mọi quan hệ
+# Example: entities only, no relations
 OKG_NO_EDGES=1 python main.py --stage train --use-ontokg --no-save-sumbest \
     --epochs 150 --save-path Results_Score/no_edges.pt
 OKG_NO_EDGES=1 python main.py --stage test --use-ontokg \
     --save-path Results_Score/no_edges.pt
 ```
 
-### 5.3. Thay đổi tri thức chỉ lúc suy luận
+### Modified knowledge at inference only
 
-Dùng một checkpoint đã huấn luyện và chỉ đặt biến lúc test: `OKG_DROP_RELATIONS=relatedTo`, `OKG_UNTYPE_EDGES=1`, `OKG_NO_EDGES=1` hoặc `OKG_EMPTY_SUBGRAPH=1`.
+Use a trained checkpoint and set the variable only for the test: `OKG_DROP_RELATIONS=relatedTo`, `OKG_UNTYPE_EDGES=1`, `OKG_NO_EDGES=1` or `OKG_EMPTY_SUBGRAPH=1`.
 
 ```bash
 OKG_EMPTY_SUBGRAPH=1 python main.py --stage test --use-ontokg \
     --save-path Results_Score/full_v2.pt
 ```
 
-Mỗi lần test ghi đè tệp `_test_results.txt` của checkpoint đó, nên hãy đổi tên tệp trước khi chạy thí nghiệm tiếp theo.
+Every test overwrites the `_test_results.txt` file of its checkpoint, so rename the file before the next experiment.
 
-### 5.4. Mở rộng đồ thị con sang láng giềng
+### Subgraphs extended to neighbors
 
 ```bash
 OKG_SUBGRAPH_HOPS=2 python main.py --stage train --use-ontokg --no-save-sumbest \
@@ -426,38 +461,38 @@ OKG_SUBGRAPH_HOPS=2 python main.py --stage test --use-ontokg \
     --save-path Results_Score/hops2.pt
 ```
 
-### 5.5. Cập nhật đồ thị trực tuyến
+### Online graph update
 
 ```bash
 python main.py --stage test --use-ontokg --test-mode online \
     --save-path Results_Score/full_v2.pt
 ```
 
-### 5.6. Đánh giá riêng tầng tri thức
+### Evaluation of the knowledge layer
 
-Chạy theo đúng thứ tự, vì script thứ hai dùng tệp do script đầu tạo ra. Kết quả lưu trong `Results_Score/`.
+Keep this order, because the second script uses a file written by the first one. The results are saved in `Results_Score/`.
 
 ```bash
-# Tốc độ truy vấn đồ thị
+# Speed of graph queries
 python OntoKG/benchmark_query_speed.py
 
-# Dự đoán liên kết (MRR, Hits@K)
+# Link prediction (MRR, Hits@K)
 python OntoKG/benchmark_link_prediction.py
 
-# Độ trễ khi xử lý từng bài
+# Latency when articles are processed one by one
 python OntoKG/benchmark_streaming.py --n 1000 --ckpt Results_Score/full_v2.pt
 
-# Chính sách cập nhật đồ thị
+# Graph update policies
 python OntoKG/benchmark_kg_update_policy.py --n 3000 --stages 5
 ```
 
-### 5.7. Độ bền vững với siêu tham số
+### Robustness to hyper-parameters
 
-Thí nghiệm gồm 9 cấu hình × 3 seed (41, 42, 43), mỗi lượt train 60 epoch. Tham số không ghi trong bảng giữ giá trị mặc định ở mục 4.2.
+The study has 9 configurations × 3 seeds (41, 42, 43), with 60 training epochs per run. Parameters that are not listed keep the default values of [Hyper-parameters](#hyper-parameters).
 
-| Cấu hình | Biến môi trường |
+| Configuration | Environment variables |
 |---|---|
-| `baseline` | (không đặt) |
+| `baseline` | (not set) |
 | `capacity_up` | `TM_NUM_LAYER=6 TM_NUM_HEADS=6 TM_DFF=1536` |
 | `capacity_down` | `TM_NUM_LAYER=3 TM_NUM_HEADS=5 TM_DFF=768` |
 | `regularization_up` | `TM_DROPOUT=0.5 TM_MMOE_DROPOUT=0.05 TM_MMOE_TEMP=1.5 TM_MMOE_LAMBDA=1e-4` |
@@ -467,10 +502,10 @@ Thí nghiệm gồm 9 cấu hình × 3 seed (41, 42, 43), mỗi lượt train 60
 | `kg_up` | `OKG_GATE_BIAS_KEY=-1.5 OKG_GATE_BIAS_SUM=-0.5 OKG_KG_LR_MULT=1.0` |
 | `kg_down` | `OKG_GATE_BIAS_KEY=-4.5 OKG_GATE_BIAS_SUM=-3.0 OKG_KG_LR_MULT=0.25` |
 
-Đặt tên checkpoint theo mẫu `Results_Score/robust/<cấu hình>_s<seed>.pt` để script phân tích tìm được kết quả:
+Name the checkpoints `Results_Score/robust/<configuration>_s<seed>.pt`, so that the analysis script finds the results:
 
 ```bash
-# Ví dụ: cấu hình capacity_down, seed 41. Dùng ( ) để biến không ảnh hưởng lệnh sau.
+# Example: capacity_down, seed 41. The parentheses keep the variables out of later commands.
 (
   export TM_NUM_LAYER=3 TM_NUM_HEADS=5 TM_DFF=768 TM_SEED=41
   CKPT=Results_Score/robust/capacity_down_s41.pt
@@ -479,63 +514,68 @@ Thí nghiệm gồm 9 cấu hình × 3 seed (41, 42, 43), mỗi lượt train 60
   python main.py --stage test --use-ontokg --save-path $CKPT
 )
 
-# Khi đã đủ 27 lượt
+# When all 27 runs are finished
 python OntoKG/anova_robustness.py
 ```
 
-## 6. Cấu trúc mã nguồn
+## Methodology
 
-```
-main.py                             Điểm vào duy nhất
-conf.py                             Siêu tham số
-pipeline_config.py                  Đường dẫn và cấu hình OntoKG
-split_dataset.py                    Chia train/val/test
+```mermaid
+flowchart LR
+    CSV[("News articles<br/>(CSV)")]
+    CSV --> E1["Modules 1–3<br/>Find and link<br/>entities"]
+    E1 --> E2["Modules 4–6<br/>Extract relations,<br/>build the graph"]
+    E2 --> E3["Module 7<br/>Entity<br/>embeddings"]
+    E3 --> GE["GraphEncoder<br/>R-GCN × 2<br/>+ GATv2"]
 
-transmtl/
-├── model.py                        Encoder, MMoE, Decoder + sao chép, CRF
-├── fusion.py                       GraphEncoder và các khối gated fusion
-├── bridge.py                       Lấy đồ thị con cho từng bài khi huấn luyện
-├── data.py, preprocessing.py       Dataset, BPE, nhãn BIOES, embedding FastText
-├── train.py, losses.py             Huấn luyện đa nhiệm (PCGrad), hàm mất mát
-└── tester.py, evaluation.py        Beam search, ROUGE, F1 từ khoá
+    CSV --> ENC["Encoder × 4"]
+    ENC --> MMOE["MMoE"]
+    MMOE --> DEC["Decoder × 4<br/>+ copying"]
+    MMOE --> CRF["CRF"]
+    GE -- "gated fusion" --> DEC
+    GE -- "gated fusion" --> CRF
+    DEC --> SUM(["Summary"])
+    CRF --> KEY(["Keyphrases"])
 
-OntoKG/
-├── module1_preprocess.py           Làm sạch, tách câu, tách từ
-├── module2_ner_concept.py          Nhận dạng thực thể và khái niệm
-├── module3_entity_linking.py       Liên kết thực thể (Wikidata, alias, PhoBERT)
-├── module4_relation_extraction.py  Trích quan hệ
-├── module5_kg_construction.py      Dựng đồ thị
-├── module6_ontology_learning.py    Học bản thể (UMAP + HDBSCAN)
-├── module7_kge_training.py         Embedding thực thể
-├── module9_local_retrieval.py      Truy vấn đồ thị từ tệp
-├── module10_online_inference.py    Dựng đồ thị con cho bài mới lúc test
-├── benchmark_*.py                  Đánh giá tầng tri thức (mục 5.6)
-├── bootstrap_significance.py       Kiểm định paired bootstrap (mục 5.1)
-└── anova_robustness.py             Phân tích ANOVA (mục 5.7)
+    classDef kg fill:#e8f4ea,stroke:#4b8b5a,color:#1b1b1b
+    classDef mtl fill:#e8eefb,stroke:#4a6fb5,color:#1b1b1b
+    class E1,E2,E3,GE kg
+    class ENC,MMOE,DEC,CRF mtl
 ```
 
-## 7. Xử lý sự cố
+*Green: OntoKG and the graph encoder. Blue: TransMTL.*
 
-| Hiện tượng | Cách xử lý |
+1. **Split.** The articles are split once into training, validation and test sets (60/20/20, seed 42). The knowledge graph is built from the training and validation articles only, so the test articles are never in it.
+2. **Preprocessing.** The text is normalized (Unicode NFC, HTML and control characters removed) and tokenized with a byte-level BPE vocabulary of 40,000 tokens. Articles are cut to 512 tokens and summaries to 128. The reference keyphrases are aligned with the article and converted to BIOES labels.
+3. **Graph construction.** Modules 1–5 find entities and concepts, link them to Wikidata or to an internal registry, extract relations with sentence patterns checked against the ontology, and build a graph with 9 relation types. Module 6 suggests ontology classes by clustering. Module 7 gives each entity a 768-dimensional PhoBERT embedding.
+4. **Model.** The shared encoder and the MMoE layer feed a pointer-generator decoder for the summary and a CRF for the keyphrases. The subgraph of each article is encoded with two R-GCN layers and one GATv2 layer and added to each branch by a separate gated fusion block. The fusion block of the keyphrase branch does not send gradients to the shared encoder, which protects the summary branch.
+5. **Training.** Both tasks are trained together with AdamW and PCGrad, and the checkpoint is chosen on the validation set.
+6. **Evaluation.** Summaries are generated by beam search and scored with ROUGE-1, ROUGE-2 and ROUGE-L. Keyphrases are scored with precision, recall and F1. The systems are compared with a paired bootstrap test, and robustness is analyzed with ANOVA over three seeds.
+
+No graph database is needed: the graph is read from files and indexed in memory.
+
+## Troubleshooting
+
+| Problem | Solution |
 |---|---|
-| Cài `fasttext` báo lỗi biên dịch | Cài trình biên dịch C++: `sudo apt install build-essential` |
-| `The NVIDIA driver on your system is too old` | Cập nhật driver, hoặc cài `torch==2.8.0` bản CUDA thấp hơn theo [hướng dẫn của PyTorch](https://pytorch.org/get-started/previous-versions/) |
-| `CUDA out of memory` | Giảm `BATCH_SIZE` trong `conf.py` |
-| `Khong tim thay file vector` | Kiểm tra lại [bước 2.2](#22-vector-fasttext) |
-| `không entity nào có embedding PhoBERT` | Làm lại [bước 2.3](#23-quyền-tải-phobert) rồi chạy lại `python main.py --stage ontokg` |
-| Module 6 báo lỗi UMAP khi có ít dữ liệu | Đặt `OKG_UMAP_COMPONENTS=5` |
-| `Chưa khai báo WIKIDATA_CONTACT` hoặc `Wikidata chưa trả lời (HTTP 429)` | Chương trình vẫn tự chờ và tra tiếp nhưng rất chậm; làm lại [bước 2.4](#24-khai-báo-liên-hệ-với-wikidata) |
-| `LỖI: không tra được Wikidata` | Kiểm tra mạng, rồi chạy tiếp theo hướng dẫn ngay bên dưới. Kết quả đã tra được vẫn giữ trong `data/wikidata_cache.json` |
-| Bước dựng đồ thị bị ngắt giữa chừng | Xem ngay bên dưới |
+| `fasttext` fails to compile | Install a C++ compiler: `sudo apt install build-essential` |
+| `The NVIDIA driver on your system is too old` | Update the driver, or install `torch==2.8.0` for an earlier CUDA version as described in the [PyTorch instructions](https://pytorch.org/get-started/previous-versions/) |
+| `CUDA out of memory` | Reduce `BATCH_SIZE` in `conf.py` |
+| `Vector file not found` | Check [fastText vectors](#fasttext-vectors) |
+| `no entity has a PhoBERT embedding` | Repeat [PhoBERT access](#phobert-access), then run `python main.py --stage ontokg` again |
+| UMAP error in module 6 with little data | Set `OKG_UMAP_COMPONENTS=5` |
+| `WIKIDATA_CONTACT is not set` or `No answer from Wikidata (HTTP 429)` | The program waits and continues, but very slowly; repeat [Wikidata contact](#wikidata-contact) |
+| `Wikidata lookup failed` | Check the network connection, then resume as described below. The answers received so far are kept in `data/wikidata_cache.json` |
+| Graph construction was interrupted | See below |
 
-**Chạy tiếp khi dựng đồ thị bị ngắt.** Module đang chạy dở để lại một tệp đầu ra chưa đầy đủ. Hãy xoá tệp đó, cùng tệp của các module phía sau nếu đã có từ lần dựng trước, rồi chạy tiếp:
+**Resuming an interrupted graph construction.** The module that was running leaves an incomplete output file. Delete this file, and the files of the later modules if they exist from an earlier run, then continue:
 
 ```bash
-rm data/module3_entity_linked.jsonl        # ví dụ: bị ngắt ở Module 3
+rm data/module3_entity_linked.jsonl        # example: interrupted in module 3
 python main.py --stage ontokg --skip-existing
 ```
 
-| Module | Tệp cần xoá trong `data/` |
+| Module | File to delete in `data/` |
 |---|---|
 | 1 | `preprocessed_articles.jsonl` |
 | 2 | `module2_ner_concept.jsonl` |
@@ -545,4 +585,26 @@ python main.py --stage ontokg --skip-existing
 | 6 | `ontology/ontology_v1.1.json` |
 | 7 | `kge/entity_embeddings.pt` |
 
-**Sau khi dựng lại đồ thị**, xoá `data/test_sg_cache.pkl` để lần test sau không dùng đồ thị con của bản cũ.
+**After rebuilding the graph**, delete `data/test_sg_cache.pkl`, so that the next test does not use subgraphs of the old graph.
+
+## Citation
+
+The paper has not been published yet. Until then, please cite the manuscript and this repository:
+
+```bibtex
+@unpublished{dinh2026transmtlontokg,
+  title  = {Knowledge-Internalizing Multi-Task Learning for Vietnamese Text Summarization and
+            Keyphrase Extraction with an Ontology-Grounded Knowledge Graph},
+  author = {Dinh, Thu Khanh and Hoang, Duc Trung and Vu, Duc Thi and Le, Hoang Son},
+  year   = {2026},
+  note   = {Manuscript. Code: https://github.com/ductrunglyn/DTK-TransMTL_OntoKG-2026}
+}
+```
+
+This work uses [fastText](https://fasttext.cc/docs/en/crawl-vectors.html), [PhoBERT](https://huggingface.co/vinai/phobert-base-v2), [underthesea](https://github.com/undertheseanlp/underthesea) and [Wikidata](https://www.wikidata.org/). Please also follow their licenses and cite them when you use them.
+
+## License and contributing
+
+- **Code.** No license has been chosen yet. Until a `LICENSE` file is added, all rights are reserved by the authors; please contact them before reusing the code.
+- **Data.** See the terms of use in [Dataset information](#dataset-information).
+- **Contributing.** Report problems and suggestions in the [issue tracker](https://github.com/ductrunglyn/DTK-TransMTL_OntoKG-2026/issues). For a pull request, describe the change, keep code and comments in English, and run the installation check in [Code and environment](#code-and-environment) before submitting.

@@ -1,30 +1,18 @@
-# module7_kge_training.py
-"""
-Module 7: Knowledge Graph Embedding Training → entity_embeddings.pt (N × 768)
-Input : ./data/kg/pykeen_triples.tsv     (output Module 5)
-        ./data/kg/entity_index.pkl       (output Module 5)
+"""Module 7: Entity embeddings -> entity_embeddings.pt (N x 768)
+Input : ./data/kg/pykeen_triples.tsv     (output of module 5)
+        ./data/kg/entity_index.pkl       (output of module 5)
 
 Output:
-  ./data/kge/entity_embeddings.pt      Tensor (N × 768) — ĐẦU VÀO TRANSMTL
-  ./data/kge/entity_to_idx.json        URI → integer index (để lookup)
-  ./data/kge/idx_to_uri.json           integer index → URI (ngược lại)
-  ./data/kge/kge_model/                PyKEEN model checkpoint
-  ./data/kge/training_results.json     Metrics: MRR, Hits@10
+  ./data/kge/entity_embeddings.pt      tensor (N x 768), the input of TransMTL
+  ./data/kge/entity_to_idx.json        URI -> row index
+  ./data/kge/idx_to_uri.json           row index -> URI
+  ./data/kge/kge_model/                PyKEEN checkpoint (only if alpha > 0)
+  ./data/kge/training_results.json     MRR, Hits@10 (only if alpha > 0)
 
-Kiến trúc:
-  - Train TransE với embedding_dim=256 (hiệu quả hơn so với 768)
-  - Project lên 768 chiều bằng linear layer đã train
-  - Kết hợp với PhoBERT surface embedding (50% KGE + 50% PhoBERT)
-  → entity_embeddings.pt shape (N, 768)
-
-Tại sao không train TransE dim=768 trực tiếp?
-  - TransE dim=768 với N=50K entities: bộ nhớ 50K×768×4B ≈ 150MB (OK)
-  - Nhưng training TransE với dim=768 hội tụ chậm hơn và không ổn định
-  - Tốt hơn: train dim=256 (nhanh, ổn định) → project lên 768
-  - Projection W: (256 → 768) học được trong quá trình train
-
-Nếu muốn dim=768 trực tiếp:
-  Đặt KGE_EMBEDDING_DIM = 768 và PROJECTION_DIM = None
+Final embedding = alpha * TransE + (1 - alpha) * PhoBERT, with alpha = OKG_COMBINE_ALPHA.
+  alpha = 0 (default): PhoBERT only, TransE is not trained
+  alpha > 0          : TransE is trained with 256 dimensions, which converges better than 768,
+                       then projected to 768 by a learned linear layer
 
 Dependencies: pip install pykeen torch
 """
@@ -52,9 +40,6 @@ try:
 except ImportError:
     HAS_PYKEEN = False
 
-# ──────────────────────────────────────────────────────────
-# Logging
-# ──────────────────────────────────────────────────────────
 LOGGER = logging.getLogger("module7_kge_training")
 if not LOGGER.handlers:
     LOGGER.setLevel(logging.INFO)
@@ -62,37 +47,29 @@ if not LOGGER.handlers:
     h.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
     LOGGER.addHandler(h)
 
-# ──────────────────────────────────────────────────────────
-# Cấu hình
-# ──────────────────────────────────────────────────────────
-KGE_EMBEDDING_DIM = 256   # dimension train TransE (hiệu quả)
-PROJECTION_DIM    = 768   # dimension đầu ra (khớp PhoBERT)
-TARGET_DIM        = 768   # dimension cuối cùng của entity_embeddings.pt
+# Settings
+KGE_EMBEDDING_DIM = 256  # TransE dimension
+PROJECTION_DIM    = 768  # output dimension (same as PhoBERT)
+TARGET_DIM        = 768  # dimension of entity_embeddings.pt
 
-KGE_MODEL         = "TransE"   # hoặc "RotatE" (chính xác hơn, chậm hơn)
+KGE_MODEL         = "TransE"  # or "RotatE" (more accurate, slower)
 KGE_EPOCHS        = 200
 KGE_BATCH_SIZE    = 1024
 KGE_LR            = 0.001
 KGE_MARGIN        = 1.0
-SPLIT_RATIOS      = [0.85, 0.075, 0.075]   # train/val/test
+SPLIT_RATIOS      = [0.85, 0.075, 0.075]  # train/val/test
 RANDOM_SEED       = 42
 
-# ── Phase 1.1: trọng số KGE khi trộn với PhoBERT ──────────
-#   0.0  = 100% PhoBERT surface (BỎ TransE — khuyến nghị khi TransE yếu):
-#          node feature đáng tin hơn, R-GCN vẫn học CẤU TRÚC từ cạnh KG.
-#          Với alpha=0.0, bước train TransE được BỎ QUA hoàn toàn (nhanh),
-#          và entity lấy thẳng từ entity_index (phủ NHIỀU entity hơn TSV).
-#   >0.0 = trộn TransE (đường cũ, phải train TransE).
-# Override bằng env: OKG_COMBINE_ALPHA=0.2 python OntoKG/module7_kge_training.py
+# Weight of TransE in the final embedding (environment variable OKG_COMBINE_ALPHA).
+# 0.0 = PhoBERT only: TransE is skipped and every entity of entity_index is covered; the graph
+# structure is still learned from the edges by the R-GCN layers of TransMTL.
 COMBINE_ALPHA     = 0.0
 
-# Ngưỡng minimum triples để train (nếu ít hơn → không đủ dữ liệu)
+# Minimum number of triples needed to train
 MIN_TRIPLES = 100
 
 
-# ──────────────────────────────────────────────────────────
-# Tiện ích load entity index
-# ──────────────────────────────────────────────────────────
+# Entity index
 def load_entity_index(path: str) -> Dict[str, Any]:
     with open(path, "rb") as f:
         return pickle.load(f)
@@ -103,10 +80,7 @@ def get_phobert_embeddings_from_index(
     uris: List[str],
     dim: int = 768,
 ) -> np.ndarray:
-    """
-    Lấy PhoBERT surface embedding từ entity_index cho các URI.
-    Trả về ma trận (N, dim). URI không có embedding → zero vector.
-    """
+    """PhoBERT embeddings of the given URIs, shape (N, dim); zero vector if there is none."""
     embs = np.zeros((len(uris), dim), dtype=np.float32)
     for i, uri in enumerate(uris):
         item = entity_data.get(uri)
@@ -121,19 +95,13 @@ def get_phobert_embeddings_from_index(
     return embs
 
 
-# ──────────────────────────────────────────────────────────
-# Projection Layer (256 → 768)
-# ──────────────────────────────────────────────────────────
+# Projection (256 -> 768)
 class LinearProjection(nn.Module):
-    """
-    Ánh xạ tuyến tính kge_dim → target_dim.
-    Được khởi tạo bằng SVD của PhoBERT embeddings để warm-start tốt.
-    """
+    """Linear map kge_dim -> target_dim."""
 
     def __init__(self, in_dim: int, out_dim: int):
         super().__init__()
         self.proj = nn.Linear(in_dim, out_dim, bias=True)
-        # Khởi tạo chuẩn Xavier
         nn.init.xavier_uniform_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
 
@@ -142,21 +110,18 @@ class LinearProjection(nn.Module):
 
 
 def train_projection(
-    kge_embs: np.ndarray,     # (N, 256) — TransE embeddings
-    phobert_embs: np.ndarray, # (N, 768) — PhoBERT surface embeddings
+    kge_embs: np.ndarray,  # (N, 256) TransE
+    phobert_embs: np.ndarray,  # (N, 768) PhoBERT
     n_epochs: int = 100,
     lr: float = 1e-3,
     device: str = "cpu",
 ) -> LinearProjection:
-    """
-    Train Linear Projection: KGE_DIM → PHOBERT_DIM
-    Mục tiêu: project KGE embedding gần với PhoBERT embedding nhất có thể.
-    Chỉ train trên entity CÓ cả 2 loại embedding (không zero vector).
+    """Train the projection so that a projected TransE vector is close to the PhoBERT vector of the
+    same entity. Only entities with both embeddings are used.
     """
     if not HAS_TORCH:
-        raise RuntimeError("PyTorch cần được cài: pip install torch")
+        raise RuntimeError("PyTorch is required: pip install torch")
 
-    # Lọc entity có cả 2 embedding
     phobert_norms = np.linalg.norm(phobert_embs, axis=1)
     valid_mask    = phobert_norms > 1e-6
     n_valid       = valid_mask.sum()
@@ -166,8 +131,8 @@ def train_projection(
 
     if n_valid < 10:
         LOGGER.warning(
-            "Quá ít entity có PhoBERT embedding (%d). "
-            "Projection sẽ không chính xác. Kiểm tra entity_index.pkl.",
+            "Too few entities have a PhoBERT embedding (%d). "
+            "The projection will be inaccurate. Check entity_index.pkl.",
             n_valid,
         )
 
@@ -177,7 +142,6 @@ def train_projection(
     if n_valid > 0:
         X = torch.tensor(kge_embs[valid_mask], dtype=torch.float32, device=device)
         Y = torch.tensor(phobert_embs[valid_mask], dtype=torch.float32, device=device)
-        # L2 normalize targets
         Y = nn.functional.normalize(Y, dim=1)
 
         for epoch in range(n_epochs):
@@ -185,7 +149,7 @@ def train_projection(
             opt.zero_grad()
             out  = proj(X)
             out  = nn.functional.normalize(out, dim=1)
-            # Cosine embedding loss (tối thiểu hoá khoảng cách)
+            # Cosine loss
             loss = (1 - (out * Y).sum(dim=1)).mean()
             loss.backward()
             opt.step()
@@ -196,20 +160,15 @@ def train_projection(
     return proj
 
 
-# ──────────────────────────────────────────────────────────
-# Kết hợp KGE + PhoBERT
-# ──────────────────────────────────────────────────────────
+# Combine TransE and PhoBERT
 def combine_embeddings(
-    kge_projected: np.ndarray,    # (N, 768) KGE sau projection
-    phobert_embs: np.ndarray,     # (N, 768) PhoBERT surface
-    alpha: float = 0.5,           # trọng số KGE (1-alpha = PhoBERT)
+    kge_projected: np.ndarray,  # (N, 768) projected TransE
+    phobert_embs: np.ndarray,  # (N, 768) PhoBERT
+    alpha: float = 0.5,  # weight of TransE
 ) -> np.ndarray:
-    """
-    Kết hợp có trọng số:
-      final = alpha * KGE_projected + (1 - alpha) * PhoBERT_surface
+    """final = alpha * TransE_projected + (1 - alpha) * PhoBERT
 
-    Với entity không có PhoBERT embedding (zero vector), dùng 100% KGE.
-    Với entity không có KGE embedding (zero vector), dùng 100% PhoBERT.
+    An entity with only one of the two embeddings uses that one alone.
     """
     phobert_norms = np.linalg.norm(phobert_embs, axis=1, keepdims=True)
     kge_norms     = np.linalg.norm(kge_projected, axis=1, keepdims=True)
@@ -217,7 +176,6 @@ def combine_embeddings(
     has_phobert = (phobert_norms > 1e-6).flatten()
     has_kge     = (kge_norms     > 1e-6).flatten()
 
-    # Normalize cả hai trước khi kết hợp
     phobert_norm = phobert_embs / np.where(phobert_norms > 1e-6, phobert_norms, 1.0)
     kge_norm     = kge_projected / np.where(kge_norms     > 1e-6, kge_norms,     1.0)
 
@@ -231,7 +189,6 @@ def combine_embeddings(
     combined[kge_only]   = kge_norm[kge_only]
     combined[bert_only]  = phobert_norm[bert_only]
 
-    # L2 normalize final
     norms = np.linalg.norm(combined, axis=1, keepdims=True)
     combined = combined / np.where(norms > 1e-6, norms, 1.0)
 
@@ -243,9 +200,7 @@ def combine_embeddings(
     return combined.astype(np.float32)
 
 
-# ──────────────────────────────────────────────────────────
-# Module 7 — Main
-# ──────────────────────────────────────────────────────────
+# Module 7
 class Module7KGETrainer:
 
     def __init__(
@@ -272,18 +227,15 @@ class Module7KGETrainer:
         self.device        = device if HAS_TORCH and torch.cuda.is_available() else "cpu"
         self.random_seed   = random_seed
 
-    # ── Step 1: Train TransE ─────────────────────────────
+    # --- Step 1: train TransE ---
     def _train_kge(
         self,
         triples_tsv: str,
         checkpoint_dir: str,
     ) -> Tuple[Any, TriplesFactory]:
-        """
-        Train KGE với PyKEEN pipeline.
-        Trả về (result, full_triples_factory).
-        """
+        """Train with the PyKEEN pipeline. Returns (result, triples_factory)."""
         if not HAS_PYKEEN:
-            raise RuntimeError("PyKEEN cần được cài: pip install pykeen")
+            raise RuntimeError("PyKEEN is required: pip install pykeen")
 
         LOGGER.info("Loading triples from %s", triples_tsv)
         full_tf = TriplesFactory.from_path(
@@ -297,8 +249,8 @@ class Module7KGETrainer:
 
         if n_triples < MIN_TRIPLES:
             raise ValueError(
-                f"Chỉ có {n_triples} triple — quá ít để train KGE. "
-                f"Cần ít nhất {MIN_TRIPLES}."
+                f"Only {n_triples} triples, too few to train. "
+                f"At least {MIN_TRIPLES} are needed."
             )
 
         train_tf, val_tf, test_tf = full_tf.split(
@@ -310,7 +262,7 @@ class Module7KGETrainer:
         LOGGER.info("Training %s (dim=%d, epochs=%d) on %s ...",
                     self.kge_model, self.kge_dim, self.n_epochs, self.device)
 
-        # ĐoạN MỚI — tương thích mọi version PyKEEN
+        # Works with every PyKEEN version
         result = pykeen_pipeline(
             model=self.kge_model,
             training=train_tf,
@@ -330,8 +282,8 @@ class Module7KGETrainer:
             stopper="early",
             stopper_kwargs={
                 "patience": 10,
-                "frequency": 5,          # kiểm tra mỗi 5 epoch
-                "relative_delta": 0.001, # dùng relative_delta thay vì delta
+                "frequency": 5,  # check every 5 epochs
+                "relative_delta": 0.001,
             },
             evaluator_kwargs={"filtered": True},
             device=self.device,
@@ -339,32 +291,27 @@ class Module7KGETrainer:
             result_tracker=None,
         )
 
-        # Lưu checkpoint
         Path(checkpoint_dir).mkdir(parents=True, exist_ok=True)
         result.save_to_directory(checkpoint_dir)
         LOGGER.info("KGE checkpoint saved → %s", checkpoint_dir)
 
         return result, full_tf
 
-    # ── Step 2: Extract & project embedding ──────────────
+    # --- Step 2: extract, project and combine ---
     def _extract_and_project(
         self,
         result: Any,
         full_tf: TriplesFactory,
         entity_index_pkl: str,
     ) -> Tuple[np.ndarray, List[str]]:
-        """
-        Trích xuất TransE embedding → project lên target_dim → kết hợp PhoBERT.
-        Trả về (combined_matrix, ordered_uris).
-        """
-        # Lấy danh sách URI theo thứ tự index của PyKEEN
+        """TransE embeddings -> projection -> combined with PhoBERT. Returns (matrix, ordered_uris)."""
+        # URIs in the index order of PyKEEN
         idx_to_uri: Dict[int, str] = {
             v: k for k, v in full_tf.entity_to_id.items()
         }
         n = full_tf.num_entities
         ordered_uris = [idx_to_uri[i] for i in range(n)]
 
-        # TransE entity embeddings (N, kge_dim)
         kge_embs = (
             result.model.entity_representations[0](indices=None)
             .detach()
@@ -373,7 +320,6 @@ class Module7KGETrainer:
         )
         LOGGER.info("KGE embedding matrix: %s", kge_embs.shape)
 
-        # Load PhoBERT surface embeddings từ entity_index
         entity_data  = load_entity_index(entity_index_pkl)
         phobert_embs = get_phobert_embeddings_from_index(
             entity_data, ordered_uris, dim=self.target_dim
@@ -381,7 +327,6 @@ class Module7KGETrainer:
         LOGGER.info("PhoBERT embeddings: %s (zero rows = no embedding)",
                     phobert_embs.shape)
 
-        # Train projection: kge_dim → target_dim
         if self.kge_dim != self.target_dim:
             LOGGER.info("Training projection %d → %d ...", self.kge_dim, self.target_dim)
             proj = train_projection(
@@ -394,17 +339,15 @@ class Module7KGETrainer:
                                             device=self.device)
                 kge_projected = proj(kge_tensor).cpu().numpy()
         else:
-            # Không cần project
             kge_projected = kge_embs
 
-        # Kết hợp KGE + PhoBERT
         combined = combine_embeddings(
             kge_projected, phobert_embs, alpha=self.combine_alpha
         )
         LOGGER.info("Final combined embedding: %s", combined.shape)
         return combined, ordered_uris
 
-    # ── Step 3: Lưu output ───────────────────────────────
+    # --- Step 3: save ---
     def _save_outputs(
         self,
         combined: np.ndarray,
@@ -415,13 +358,11 @@ class Module7KGETrainer:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
 
-        # 1. entity_embeddings.pt — đây là đầu ra chính
         emb_tensor = torch.tensor(combined, dtype=torch.float32)
         torch.save(emb_tensor, out / "entity_embeddings.pt")
         LOGGER.info("entity_embeddings.pt saved: shape=%s → %s",
                     tuple(emb_tensor.shape), out / "entity_embeddings.pt")
 
-        # 2. Mapping URI ↔ index
         uri_to_idx = {uri: i for i, uri in enumerate(ordered_uris)}
         idx_to_uri = {i: uri for i, uri in enumerate(ordered_uris)}
 
@@ -434,10 +375,9 @@ class Module7KGETrainer:
         )
         LOGGER.info("Mappings saved: entity_to_idx.json + idx_to_uri.json")
 
-        # 3. Training results
         metrics = {}
         if result is None:
-            metrics = {"note": "PhoBERT-only (alpha=0.0) — không train TransE"}
+            metrics = {"note": "PhoBERT only (alpha=0.0), TransE not trained"}
         else:
             try:
                 metrics = {
@@ -446,7 +386,7 @@ class Module7KGETrainer:
                     "hits_at_10":   result.get_metric("hits_at_10"),
                 }
             except Exception:
-                metrics = {"note": "Metrics không khả dụng từ PyKEEN result"}
+                metrics = {"note": "Metrics not available in the PyKEEN result"}
 
         training_info = {
             "model":        self.kge_model,
@@ -486,59 +426,51 @@ class Module7KGETrainer:
                 print(f"    {k:<20}: {v}")
         print()
         print("  Output files:")
-        print("    entity_embeddings.pt  ← ĐẦU VÀO TRANSMTL")
-        print("    entity_to_idx.json    ← URI → index (dùng khi lookup)")
+        print("    entity_embeddings.pt  <- input of TransMTL")
+        print("    entity_to_idx.json    <- URI -> index")
         print("    idx_to_uri.json       ← index → URI")
         print("    kge_model/            ← PyKEEN checkpoint")
         print("=" * 55)
 
-    # ── Phase 1.1: đường tắt PhoBERT-only (alpha=0, BỎ TransE) ──
+    # --- PhoBERT only (alpha = 0) ---
     def _train_phobert_only(
         self,
         entity_index_pkl: str,
         output_dir:       str,
     ):
+        """With alpha = 0 the result is the PhoBERT embedding, so TransE is not trained. The entities
+        come from entity_index.pkl instead of the TSV file, which also covers entities without any
+        semantic relation.
         """
-        Khi combine_alpha=0.0, kết quả cuối = 100% PhoBERT surface embedding
-        -> train TransE là VÔ ÍCH. Đường tắt này:
-          - KHÔNG train TransE (tiết kiệm ~1h GPU),
-          - lấy entity trực tiếp từ entity_index.pkl (KHÔNG qua pykeen_triples.tsv)
-            -> phủ được cả entity không có quan hệ ngữ nghĩa (trước đây các
-            entity này bị loại khỏi TSV nên tra cứu ra zero vector).
-        Cấu trúc đồ thị vẫn được R-GCN học từ CẠNH (edge_index/edge_type)
-        trong LocalKGRetriever — không mất thông tin cấu trúc KG.
-        """
-        LOGGER.info("combine_alpha=0.0 -> PHOBERT-ONLY: bỏ train TransE, "
-                    "lấy entity từ %s", entity_index_pkl)
+        LOGGER.info("combine_alpha=0.0 -> PhoBERT only: TransE is not trained, "
+                    "entities taken from %s", entity_index_pkl)
         entity_data = load_entity_index(entity_index_pkl)
 
-        # Chỉ giữ entity CÓ PhoBERT embedding (entity không có sẽ ra zero
-        # vector khi tra cứu — như hành vi cũ — nên loại để ma trận nhỏ gọn).
+        # Entities without an embedding are left out; looking them up returns a zero vector
         ordered_uris: List[str] = []
         for uri, item in entity_data.items():
             emb = item.get("embedding") if isinstance(item, dict) else None
             if emb is not None and len(emb) == self.target_dim:
                 ordered_uris.append(uri)
-        LOGGER.info("PhoBERT-only: %d/%d entity có embedding %d-d",
+        LOGGER.info("PhoBERT-only: %d/%d entities have a %d-d embedding",
                     len(ordered_uris), len(entity_data), self.target_dim)
         if not ordered_uris:
             raise SystemExit(
-                "LỖI: không entity nào có embedding PhoBERT nên đồ thị tri thức không dùng "
-                "được. Thường do Module 3 không tải được vinai/phobert-base-v2: xem README.md "
-                "mục 2.3, rồi chạy lại từ đầu: python main.py --stage ontokg"
+                "ERROR: no entity has a PhoBERT embedding, so the knowledge graph cannot be used. "
+                "Module 3 probably could not download vinai/phobert-base-v2: see 'PhoBERT access' "
+                "in README.md, then start again: python main.py --stage ontokg"
             )
 
         phobert = get_phobert_embeddings_from_index(
             entity_data, ordered_uris, dim=self.target_dim
         )
-        # L2 normalize (nhất quán với combine_embeddings ở đường cũ)
         norms = np.linalg.norm(phobert, axis=1, keepdims=True)
         combined = (phobert / np.where(norms > 1e-6, norms, 1.0)).astype(np.float32)
 
         self._save_outputs(combined, ordered_uris, result=None, output_dir=output_dir)
         return combined, ordered_uris
 
-    # ── Entry point ──────────────────────────────────────
+    # --- Entry point ---
     def train(
         self,
         triples_tsv:      str,
@@ -546,48 +478,39 @@ class Module7KGETrainer:
         output_dir:       str = "./data/kge",
     ):
         if not HAS_TORCH:
-            raise RuntimeError("PyTorch cần được cài: pip install torch")
+            raise RuntimeError("PyTorch is required: pip install torch")
 
-        # Phase 1.1: alpha=0 -> bỏ TransE, dùng PhoBERT thuần (nhanh + sạch)
         if self.combine_alpha <= 0.0:
             return self._train_phobert_only(entity_index_pkl, output_dir)
 
         if not HAS_PYKEEN:
-            raise RuntimeError("PyKEEN cần được cài: pip install pykeen")
+            raise RuntimeError("PyKEEN is required: pip install pykeen")
 
         checkpoint_dir = str(Path(output_dir) / "kge_model")
 
-        # Step 1: Train KGE
         result, full_tf = self._train_kge(triples_tsv, checkpoint_dir)
 
-        # Step 2: Extract + project + combine
         combined, ordered_uris = self._extract_and_project(
             result, full_tf, entity_index_pkl
         )
 
-        # Step 3: Save
         self._save_outputs(combined, ordered_uris, result, output_dir)
 
         return combined, ordered_uris
 
 
-# ──────────────────────────────────────────────────────────
-# Hàm tiện ích dùng trong TransMTL (inference)
-# ──────────────────────────────────────────────────────────
+# Lookup helpers
 def load_entity_embeddings(
     embeddings_pt: str,
     entity_to_idx_json: str,
 ) -> Tuple[torch.Tensor, Dict[str, int]]:
-    """
-    Load entity_embeddings.pt và mapping URI → index.
-    Dùng trong TransMTL khi cần tra cứu embedding cho entity.
+    """Load entity_embeddings.pt and the URI -> index mapping.
 
-    Ví dụ:
+    Example:
         emb_matrix, uri_to_idx = load_entity_embeddings(
             "./data/kge/entity_embeddings.pt",
             "./data/kge/entity_to_idx.json",
         )
-        # Tra cứu embedding cho URI
         idx = uri_to_idx.get("http://www.wikidata.org/entity/Q1748")
         if idx is not None:
             ha_noi_emb = emb_matrix[idx]  # tensor (768,)
@@ -606,41 +529,29 @@ def get_entity_embedding(
     uri_to_idx: Dict[str, int],
     fallback_dim: int = 768,
 ) -> torch.Tensor:
-    """
-    Tra cứu embedding cho một URI.
-    Nếu URI không có trong index → trả về zero vector (entity chưa biết).
-
-    Trong TransMTL, nếu gặp zero vector, model sẽ dùng PhoBERT embedding
-    của surface form thay thế (xử lý ở gated fusion).
-    """
+    """Embedding of one URI; zero vector if the entity is unknown."""
     idx = uri_to_idx.get(uri)
     if idx is not None:
         return emb_matrix[idx]
     return torch.zeros(fallback_dim)
 
 
-# ──────────────────────────────────────────────────────────
-# MAIN
-# ──────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import os
     DATA = os.environ.get("OKG_DATA_DIR", "./data")
     device = os.environ.get("OKG_DEVICE", "cuda")
-    # Phase 1.1: alpha đọc từ env, mặc định COMBINE_ALPHA (=0.0, PhoBERT-only).
-    #   OKG_COMBINE_ALPHA=0.0  -> PhoBERT thuần, BỎ train TransE (nhanh, khuyến nghị)
-    #   OKG_COMBINE_ALPHA=0.2  -> trộn 20% TransE (đường cũ, train TransE)
     alpha = float(os.environ.get("OKG_COMBINE_ALPHA", COMBINE_ALPHA))
     print(f"[module7] combine_alpha = {alpha} "
-          f"({'PhoBERT-only, bỏ TransE' if alpha <= 0.0 else 'trộn TransE + PhoBERT'})")
+          f"({'PhoBERT only' if alpha <= 0.0 else 'TransE + PhoBERT'})")
     trainer = Module7KGETrainer(
         kge_model="TransE",
-        kge_dim=256,          # train efficient
-        target_dim=768,       # output khớp PhoBERT
+        kge_dim=256,
+        target_dim=768,
         n_epochs=200,
         batch_size=1024,
         lr=0.001,
         margin=1.0,
-        combine_alpha=alpha,  # Phase 1.1 (0.0 = 100% PhoBERT surface)
+        combine_alpha=alpha,
         device=device,
     )
 
@@ -650,18 +561,18 @@ if __name__ == "__main__":
         output_dir=os.path.join(DATA, "kge"),
     )
 
-    # Verify output
+    # Check the output
     emb_matrix, uri_to_idx = load_entity_embeddings(
         os.path.join(DATA, "kge", "entity_embeddings.pt"),
         os.path.join(DATA, "kge", "entity_to_idx.json"),
     )
     print(f"\nVerify: entity_embeddings.pt shape = {tuple(emb_matrix.shape)}")
-    print(f"        Số URI trong index           = {len(uri_to_idx):,}")
+    print(f"        URIs in the index            = {len(uri_to_idx):,}")
 
-    # Test tra cứu một entity (Wikidata Hà Nội)
+    # Example: look up Hanoi (Wikidata Q1748)
     ha_noi_uri = "http://www.wikidata.org/entity/Q1748"
     ha_noi_emb = get_entity_embedding(ha_noi_uri, emb_matrix, uri_to_idx)
     if ha_noi_emb.norm() > 0:
-        print(f"        Hà Nội embedding norm        = {ha_noi_emb.norm().item():.4f}")
+        print(f"        Hanoi embedding norm         = {ha_noi_emb.norm().item():.4f}")
     else:
-        print("        Hà Nội chưa có trong KG (zero vector)")
+        print("        Hanoi is not in the graph (zero vector)")

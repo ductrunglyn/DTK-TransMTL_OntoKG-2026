@@ -1,25 +1,21 @@
-# benchmark_link_prediction.py
-"""
-BẢNG 7 — Đánh giá chất lượng KGE bằng LINK PREDICTION (chuẩn cộng đồng KG).
+"""Link prediction on the semantic graph of OntoKG.
 
-Protocol (không leakage):
-  1. Lấy 53k cạnh ngữ nghĩa của OntoKG, khử trùng lặp, tách 90% train / 10% test
-     (seed 42).
-  2. TransE được TRAIN LẠI chỉ trên 90% train (embedding PhoBERT là text-derived,
-     alpha=0.0, không học từ triple nên không leakage).
-  3. Với mỗi triple test (h, r, t): xếp hạng ứng viên cho cả 2 chiều
-     (đoán t biết (h,r,?) và đoán h biết (?,r,t)) trên TOÀN BỘ entity của đồ thị
-     ngữ nghĩa, theo thiết lập FILTERED (loại các đáp án đúng khác đã biết).
-  4. Metric: MRR, Hits@1/3/10 (trung bình 2 chiều).
+Protocol:
+  1. Remove duplicate semantic edges and split them 90% train / 10% test (seed 42).
+  2. Train TransE on the 90% only. PhoBERT embeddings come from text, not from triples, so
+     the test triples do not leak.
+  3. For each test triple (h, r, t), rank all entities for both (h, r, ?) and (?, r, t), in
+     the filtered setting (other correct answers are removed).
+  4. Report MRR and Hits@1/3/10, averaged over both directions.
 
-Các phương pháp so sánh:
-  - Random             : cận dưới (kỳ vọng Hits@10 = 10/N).
-  - PhoBERT cosine     : score = cos(e_h, e_t) — thuần ngữ nghĩa văn bản, bỏ qua r.
-  - PhoBERT + r-trans  : r_vec = mean(e_t - e_h) trên train; score = -||e_h+r_vec-e_t||.
-  - TransE (dim 256)   : train trên 90% train split, margin ranking + neg sampling.
+Methods:
+  - Random             : lower bound
+  - PhoBERT cosine     : cos(e_h, e_t), ignores the relation
+  - PhoBERT + r-trans  : r_vec = mean(e_t - e_h) on train; score = -||e_h + r_vec - e_t||
+  - TransE (dim 256)   : margin ranking loss with negative sampling
 
-Chạy:  python OntoKG/benchmark_link_prediction.py [--dim 256] [--epochs 200]
-Kết quả: Results_Score/kg_link_prediction.txt (+ .csv)
+Usage:  python OntoKG/benchmark_link_prediction.py [--dim 256] [--epochs 200]
+Output: Results_Score/kg_link_prediction.txt (+ .csv)
 """
 import argparse
 import json
@@ -56,26 +52,26 @@ def load_triples():
 
 
 def rank_metrics(scores, gold_idx, filt_idx):
-    """scores: (N,) điểm càng CAO càng tốt; filt: các đáp án đúng khác cần loại."""
+    """scores: (N,), higher is better; filt: other correct answers to remove."""
     s_gold = scores[gold_idx].clone()
-    scores[filt_idx] = -np.inf           # filtered setting
+    scores[filt_idx] = -np.inf  # filtered setting
     rank = int((scores > s_gold).sum().item()) + 1
     return rank
 
 
 def evaluate(name, score_fn, test, ent2id, true_tails, true_heads, N, device):
-    """score_fn(h_id, r_id, mode) -> tensor (N,) điểm mọi ứng viên."""
+    """score_fn(h_id, r_id, mode) -> tensor (N,) with the score of every candidate."""
     ranks = []
     t0 = time.time()
     for h, r, t in test:
         hid, tid = ent2id[h], ent2id[t]
-        # đoán TAIL (loại self: h không phải đáp án hợp lệ vì đã bỏ triple h==t)
+        # Predict the tail (h itself is not a valid answer: triples with h == t were removed)
         sc = score_fn(hid, r, "tail")
         sc[hid] = -np.inf
         filt = torch.tensor([x for x in true_tails.get((hid, r), ()) if x != tid],
                             dtype=torch.long, device=device)
         ranks.append(rank_metrics(sc, tid, filt))
-        # đoán HEAD
+        # Predict the head
         sc = score_fn(tid, r, "head")
         sc[tid] = -np.inf
         filt = torch.tensor([x for x in true_heads.get((tid, r), ()) if x != hid],
@@ -107,7 +103,7 @@ def train_transe(train, N, n_rel, dim, epochs, device, seed=42):
         for i in range(0, n, bs):
             idx = perm[i:i + bs]
             h, r, t = H[idx], Rl[idx], T[idx]
-            # negative: hỏng head hoặc tail ngẫu nhiên
+            # Negative samples: replace the head or the tail at random
             neg = torch.randint(0, N, (idx.numel(),), device=device)
             corrupt_head = torch.rand(idx.numel(), device=device) < 0.5
             nh = torch.where(corrupt_head, neg, h)
@@ -116,7 +112,7 @@ def train_transe(train, N, n_rel, dim, epochs, device, seed=42):
             d_neg = (E(nh) + R(r) - E(nt)).norm(p=2, dim=1)
             loss = torch.relu(1.0 + d_pos - d_neg).mean()
             opt.zero_grad(); loss.backward(); opt.step()
-            with torch.no_grad():   # chuẩn hoá các ENTITY chạm tới trong batch (chuẩn TransE)
+            with torch.no_grad():  # normalise the entities of the batch, as in the TransE paper
                 touched = torch.cat([h, t, nh, nt]).unique()
                 E.weight.data[touched] = torch.nn.functional.normalize(
                     E.weight.data[touched], dim=1)
@@ -139,27 +135,27 @@ def main():
     N, n_rel = len(ents), len(RELATION_TO_ID)
     ent2id = {e: i for i, e in enumerate(ents)}
     tri_id = [(ent2id[h], r, ent2id[t]) for h, r, t in triples]
-    print(f"[KG] {N:,} entity | {len(triples):,} triple (khử trùng lặp) | {n_rel} quan hệ")
+    print(f"[KG] {N:,} entities | {len(triples):,} unique triples | {n_rel} relations")
 
     perm = rng.permutation(len(triples))
     n_test = len(triples) // 10
     test_ids = set(perm[:n_test].tolist())
     train = [tri_id[i] for i in range(len(tri_id)) if i not in test_ids]
     test  = [triples[i] for i in sorted(test_ids)]
-    # test chỉ giữ triple mà cả h,t đều xuất hiện trong train (chuẩn LP)
+    # Test triples whose head and tail both occur in train
     ents_in_train = {a for a, _, _ in train} | {c for _, _, c in train}
     test = [(h, r, t) for h, r, t in test
             if ent2id[h] in ents_in_train and ent2id[t] in ents_in_train]
-    print(f"[split] train={len(train):,} | test={len(test):,} (đã lọc entity lạ)")
+    print(f"[split] train={len(train):,} | test={len(test):,} (unseen entities removed)")
 
-    # filter dicts trên TOÀN BỘ triple (train + test) — filtered setting
+    # Filter sets over all triples (train + test)
     true_tails, true_heads = defaultdict(list), defaultdict(list)
     for a, b, c in tri_id:
         true_tails[(a, b)].append(c)
         true_heads[(c, b)].append(a)
 
-    # ── PhoBERT embeddings (778-d text-derived, alpha=0.0 — không leakage) ──
-    print("[emb] nạp PhoBERT entity embeddings...")
+    # PhoBERT embeddings
+    print("[emb] loading the PhoBERT entity embeddings...")
     with open(IDX_JSON, "r", encoding="utf-8") as f:
         uri2idx = json.load(f)
     big = torch.load(EMB_PT, map_location="cpu")
@@ -175,20 +171,20 @@ def main():
             miss += 1
     del big
     pho = torch.nn.functional.normalize(pho, dim=1).to(device)
-    print(f"[emb] khớp {N-miss}/{N} entity (thiếu {miss})")
+    print(f"[emb] {N-miss}/{N} entities found ({miss} missing)")
 
-    # r-translation trung bình trên train (không gian PhoBERT)
+    # Mean translation vector of each relation on train
     r_vec = torch.zeros(n_rel, pho.shape[1], device=device)
     cnt = torch.zeros(n_rel, device=device)
     for a, b, c in train:
         r_vec[b] += pho[c] - pho[a]; cnt[b] += 1
     r_vec = r_vec / cnt.clamp(min=1).unsqueeze(1)
 
-    # ── TransE train trên 90% ──
-    print(f"[TransE] train dim={args.dim}, {args.epochs} epoch trên {len(train):,} triple...")
+    # TransE
+    print(f"[TransE] train dim={args.dim}, {args.epochs} epochs on {len(train):,} triples...")
     tE, tR = train_transe(train, N, n_rel, args.dim, args.epochs, device, args.seed)
 
-    # ── score functions (điểm càng cao càng tốt) ──
+    # Score functions (higher is better)
     g = torch.Generator(device="cpu").manual_seed(args.seed)
     def sc_random(a, r, mode):
         return torch.rand(N, generator=g).to(device)
@@ -201,7 +197,7 @@ def main():
         q = tE[a] + tR[r] if mode == "tail" else tE[a] - tR[r]
         return -(tE - q).norm(p=2, dim=1)
 
-    print(f"[eval] filtered ranking trên {N:,} ứng viên × {len(test):,} triple × 2 chiều")
+    print(f"[eval] filtered ranking: {N:,} candidates x {len(test):,} triples x 2 directions")
     rows = []
     for name, fn in [("Random", sc_random), ("PhoBERT cosine", sc_cos),
                      ("PhoBERT + r-translation", sc_photr),
@@ -211,11 +207,11 @@ def main():
 
     W = 76
     lines = ["=" * W,
-             "BẢNG 7 — LINK PREDICTION trên KG ngữ nghĩa OntoKG (filtered, 2 chiều)",
+             "LINK PREDICTION on the semantic graph of OntoKG (filtered, both directions)",
              f"{N:,} entity | train {len(train):,} / test {len(test):,} triple "
-             f"(90/10, seed {args.seed}) | TransE train CHỈ trên train split",
+             f"(90/10, seed {args.seed}) | TransE trained on the train split only",
              "=" * W,
-             f"{'Phương pháp':26s} {'MRR':>8s} {'Hits@1':>8s} {'Hits@3':>8s} {'Hits@10':>8s}",
+             f"{'Method':26s} {'MRR':>8s} {'Hits@1':>8s} {'Hits@3':>8s} {'Hits@10':>8s}",
              "-" * W]
     for name, r in rows:
         lines.append(f"{name:26s} {r['mrr']:>8.4f} {r['h1']:>8.4f} "

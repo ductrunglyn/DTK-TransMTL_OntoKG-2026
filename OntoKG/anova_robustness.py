@@ -1,31 +1,24 @@
-# anova_robustness.py
-"""
-PHÂN TÍCH ROBUSTNESS + ANOVA cho TransMTL+OntoKG (đọc kết quả run_robustness.sh).
+"""Robustness study of TransMTL + OntoKG: repeated-measures ANOVA over the hyper-parameter runs.
 
-Hai mức kiểm định (theo thiết kế family-level sensitivity analysis):
+1) Within group: repeated-measures ANOVA.
+   Each group has k = 3 levels (baseline / *_up / *_down); the seeds are the repeated
+   measures (n = 3). H0: the levels of a group perform equally. Reports F, p, partial eta^2.
+     SS_factor  = n * sum_l (mean_l - GM)^2        df = k-1
+     SS_subject = k * sum_s (mean_s - GM)^2        df = n-1
+     SS_error   = SS_total - SS_factor - SS_subject,  df = (k-1)(n-1)
+     F = MS_factor / MS_error;   eta^2_p = SS_factor / (SS_factor + SS_error)
 
-1) WITHIN-GROUP — Repeated Measures ANOVA:
-   Trong mỗi nhóm cấu hình (baseline / *_up / *_down, k=3 mức), seed đóng vai
-   trò phép đo lặp (n=3 chủ thể). H0: không có khác biệt hiệu năng giữa các mức
-   cấu hình trong nhóm. Báo cáo F, p, partial η².
-     SS_factor  = n·Σ_l (x̄_l − GM)²        df = k−1
-     SS_subject = k·Σ_s (x̄_s − GM)²        df = n−1
-     SS_error   = SS_total − SS_factor − SS_subject,  df = (k−1)(n−1)
-     F = MS_factor / MS_error;   η²_p = SS_factor / (SS_factor + SS_error)
-
-2) GROUP-LEVEL — RM-ANOVA có block (randomized complete block, block = seed):
-   Robustness score của nhóm g tại seed s:
+2) Between groups: ANOVA on the robustness score, with the seed as block:
      R(g,s) = mean(Combine_up(s), Combine_down(s)) / Combine_baseline(s)
-   (càng gần 1 = càng ổn định). H0: các nhóm ổn định như nhau.
+   (closer to 1 = more stable). H0: all groups are equally stable.
 
-Metric: Combine = (ROUGE-L + Key F1) / 2 (cả hai bị chặn [0,1], cùng thang).
+Metric: Combine = (ROUGE-L + Key F1) / 2.
 
-LƯU Ý DIỄN GIẢI (ghi vào bài): các seed không phải mẫu độc lập hoàn toàn
-(chung dữ liệu + quy trình), kiểm định mang tính KHÁM PHÁ, đánh giá xu hướng
-nhất quán chứ không phải suy luận chặt chẽ.
+The seeds share the data and the training procedure and are not fully independent samples,
+so the tests are exploratory.
 
-Chạy:  python OntoKG/anova_robustness.py [--dir Results_Score/robust]
-Ra:    Results_Score/robustness_anova.txt (+ .csv số liệu từng run)
+Usage:  python OntoKG/anova_robustness.py [--dir Results_Score/robust]
+Output: Results_Score/robustness_anova.txt and .csv (scores of each run)
 """
 import argparse
 import re
@@ -55,7 +48,7 @@ def parse_result(path):
 
 
 def rm_anova(matrix):
-    """matrix: (n_subjects, k_levels). Trả (F, p, eta2_p, df1, df2)."""
+    """matrix: (n_subjects, k_levels). Returns (F, p, eta2_p, df1, df2)."""
     m = np.asarray(matrix, dtype=float)
     n, k = m.shape
     gm = m.mean()
@@ -81,8 +74,8 @@ def main():
     args = ap.parse_args()
     d = Path(args.dir)
 
-    # ── nạp toàn bộ run ──
-    data = {}      # (config, seed) -> dict metric
+    # Load all runs
+    data = {}  # (config, seed) -> metrics
     missing = []
     configs = ["baseline"] + [v for pair in GROUPS.values() for v in pair]
     for cfg in configs:
@@ -95,7 +88,7 @@ def main():
             else:
                 missing.append(p.name)
     if missing:
-        print(f"[!] THIẾU {len(missing)} run: {missing[:6]}{'...' if len(missing)>6 else ''}")
+        print(f"[!] MISSING {len(missing)} runs: {missing[:6]}{'...' if len(missing)>6 else ''}")
     have = {c for (c, s) in data}
     seeds_ok = [s for s in SEEDS if all((c, s) in data for c in have)]
 
@@ -103,38 +96,38 @@ def main():
     lines = ["=" * W,
              "ROBUSTNESS EVALUATION — RM-ANOVA (family-level sensitivity, TransMTL+OntoKG)",
              f"Combine = (ROUGE-L + KeyF1)/2 | seeds = {list(SEEDS)} | "
-             f"{len(data)}/{len(configs)*len(SEEDS)} run có kết quả",
+             f"{len(data)}/{len(configs)*len(SEEDS)} runs have results",
              "=" * W, "",
-             "── BẢNG A: hiệu năng từng cấu hình (mean ± std trên các seed) ──",
-             f"{'Cấu hình':22s} {'ROUGE-L':>16s} {'Key F1':>16s} {'Combine':>16s}"]
+             "-- TABLE A: scores of each configuration (mean ± std over the seeds) --",
+             f"{'Configuration':22s} {'ROUGE-L':>16s} {'Key F1':>16s} {'Combine':>16s}"]
     for cfg in configs:
         runs = [data[(cfg, s)] for s in SEEDS if (cfg, s) in data]
         if not runs:
-            lines.append(f"{cfg:22s} {'(thiếu)':>16s}")
+            lines.append(f"{cfg:22s} {'(missing)':>16s}")
             continue
         def ms(key):
             v = np.array([r[key] for r in runs])
             return f"{v.mean():.4f}±{v.std(ddof=0):.4f}"
         lines.append(f"{cfg:22s} {ms('rl'):>16s} {ms('f1'):>16s} {ms('combine'):>16s}")
 
-    # ── 1) within-group RM-ANOVA ──
-    lines += ["", "── BẢNG B: within-group RM-ANOVA trên Combine "
-                  "(H0: các mức trong nhóm không khác nhau) ──",
-              f"{'Nhóm':18s} {'F':>10s} {'df':>9s} {'p':>10s} {'η²_p':>8s} {'KL':>5s}"]
+    # 1) Within group
+    lines += ["", "-- TABLE B: within-group RM-ANOVA on Combine "
+                  "(H0: the levels of a group do not differ) --",
+              f"{'Group':18s} {'F':>10s} {'df':>9s} {'p':>10s} {'η²_p':>8s} {'sig':>5s}"]
     for gname, (up, down) in GROUPS.items():
         lv = ["baseline", up, down]
         if not all((c, s) in data for c in lv for s in SEEDS):
-            lines.append(f"{gname:18s} {'(thiếu run)':>10s}")
+            lines.append(f"{gname:18s} {'(runs missing)':>10s}")
             continue
         m = [[data[(c, s)]["combine"] for c in lv] for s in SEEDS]
         F, p, e2, d1, d2 = rm_anova(m)
         lines.append(f"{gname:18s} {F:>10.3f} {f'({d1},{d2})':>9s} "
                      f"{p:>10.4f} {e2:>8.3f} {sig_mark(p):>5s}")
 
-    # ── 2) group-level: robustness score + RM-ANOVA block=seed ──
-    lines += ["", "── BẢNG C: robustness summary score R(g,s) = mean(up,down)/baseline "
-                  "(≈1 = ổn định) ──",
-              f"{'Nhóm':18s} " + " ".join(f"seed{s:>2d}" for s in SEEDS) + "   mean"]
+    # 2) Between groups
+    lines += ["", "-- TABLE C: robustness score R(g,s) = mean(up,down)/baseline "
+                  "(close to 1 = stable) --",
+              f"{'Group':18s} " + " ".join(f"seed{s:>2d}" for s in SEEDS) + "   mean"]
     R = {}
     for gname, (up, down) in GROUPS.items():
         row = []
@@ -149,12 +142,12 @@ def main():
     if len(R) >= 2:
         m = np.array([[R[g][i] for g in R] for i in range(len(SEEDS))])
         F, p, e2, d1, d2 = rm_anova(m)
-        lines += ["", "RM-ANOVA có block (block=seed) trên robustness score giữa các nhóm:",
+        lines += ["", "Between-group ANOVA on the robustness score (block = seed):",
                   f"  F({d1},{d2}) = {F:.3f} | p = {p:.4f} {sig_mark(p)} | partial η² = {e2:.3f}",
-                  "  H0: các nhóm cấu hình ổn định như nhau."]
+                  "  H0: all groups are equally stable."]
 
-    lines += ["", "LƯU Ý: seeds chia sẻ dữ liệu/quy trình huấn luyện — kiểm định mang tính",
-              "khám phá (exploratory), đánh giá xu hướng nhất quán, không phải suy luận chặt.",
+    lines += ["", "NOTE: the seeds share the data and the training procedure, so these tests are",
+              "exploratory: they show consistent trends, not strict inference.",
               "=" * W]
     report = "\n".join(lines)
     print(report)

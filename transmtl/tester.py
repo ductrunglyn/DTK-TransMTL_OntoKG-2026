@@ -1,4 +1,3 @@
-# testing_v2.py
 import logging
 import time
 import numpy as np
@@ -6,32 +5,26 @@ import torch
 from rouge_score import rouge_scorer
 
 from .data import get_loaders, get_loader_for_csv, subword_labels_to_word_labels
-# FIX: đổi TransMTL_v2 → TransMTL
 from .model import TransformerMTL
 from .preprocessing import load_fasttext_bin_embeddings, seed_everything, ids_to_text, convert_tags_to_keyphrases
-# FIX: đổi utils_v2 → utils  +  thêm compute_summary_loss_from_logprobs
 from .losses import (
     compute_summary_loss_from_logits,
-    compute_summary_loss_from_logprobs,   # FIX 4: cần cho copy mechanism
+    compute_summary_loss_from_logprobs,
     subword_labels_to_word_labels_fallback,
     load_checkpoint_state,
     ensure_decoder_sos,
 )
-from .bridge import OntoKGBridge   # OntoKG: truy vấn đồ thị khi test
+from .bridge import OntoKGBridge
 
 seed_everything(42)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("test")
 
 
-# ============================================================
-#  FIX 2: Decode ids → text dùng tokenizer.decode() (BPE-aware)
-# ============================================================
+# Decode ids to text with tokenizer.decode() (BPE-aware)
 def _decode_ids_to_text(ids, tokenizer, idx2word, pad_idx, cls_idx, sep_idx):
-    """
-    Ưu tiên tokenizer.decode() để xử lý đúng byte-level BPE prefix (Ġ).
-    Tránh lỗi: "ng" + "ày" → "ng ày" thay vì "ngày".
-    Fallback về ids_to_text() khi tokenizer không có sẵn.
+    """Decode with tokenizer.decode() so that byte-level BPE pieces are joined correctly
+    ("ng" + "ày" -> "ngày", not "ng ày"). Falls back to ids_to_text() without a tokenizer.
     """
     filtered = [
         int(i) for i in ids
@@ -47,18 +40,12 @@ def _decode_ids_to_text(ids, tokenizer, idx2word, pad_idx, cls_idx, sep_idx):
             return tokenizer.decode(filtered).strip()
         except Exception:
             pass
-    # fallback
     return ids_to_text(filtered, idx2word, pad_idx, cls_idx, sep_idx)
 
 
-# ============================================================
-#  FIX 4: Chọn loss function phù hợp (CE vs NLL)
-# ============================================================
+# Summary loss that matches the model output
 def _compute_summary_loss(out, tgt_sum, pad_idx, ignore_index, label_smoothing, device):
-    """
-    Dùng NLLLoss khi copy mechanism bật (summary_log_probs có sẵn).
-    Dùng CrossEntropyLoss khi chỉ có summary_logits.
-    """
+    """NLL loss when the copy mechanism is on (summary_log_probs), cross-entropy otherwise."""
     log_probs = out.get("summary_log_probs")
     logits    = out.get("summary_logits")
 
@@ -75,49 +62,41 @@ def _compute_summary_loss(out, tgt_sum, pad_idx, ignore_index, label_smoothing, 
     return torch.tensor(0.0, device=device)
 
 
-# ============================================================
-#  run_test
-# ============================================================
 def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d_model, pad_idx,
              pretrained_vec_path, num_layers, num_heads, dff, dropout, freeze_embeddings, mmoe_num_experts,
              mmoe_expert_hidden, mmoe_gate_hidden, mmoe_dropout, mmoe_use_residual, mmoe_gate_temperature,
              mmoe_residual_scale, ignore_index, device, use_mmoe, size_vocab,
-             # ── OntoKG params (khớp với train_v2.train_model) ──
+             # OntoKG
              use_ontokg=False, entity_emb_path=None, entity_idx_path=None,
              tokenizer_csv=None,
-             # ── Kịch bản đánh giá OntoKG ──
-             #   test_mode = "static"  : truy vấn KG theo article_id (chỉ đúng khi
-             #                           bài test nằm trong KG, vd train/val transductive).
-             #             = "offline" : trích entity từ văn bản test -> link vào KG
-             #                           train+val (CHỈ ĐỌC), không cập nhật KG.
-             #             = "online"  : như offline + thêm entity/quan hệ MỚI từ
-             #                           văn bản test (cập nhật KG động).
+             # How the graph is used:
+             #   "offline": link the entities of the test article to the train+val graph (read-only)
+             #   "online" : offline + add the new entities and relations of the test article
+             #   "static" : look up by article_id (only for articles that are already in the graph)
              test_mode="static", okg_data_dir=None, okg_device=None,
-             # ── Decode config (ROUGE-L nhạy với độ dài chuỗi sinh) ──
+             # Decoding
              beam_size=3, len_penalty=0.6,
-             # ── Dump dự đoán từng mẫu cho kiểm định bootstrap ──
+             # Write per-article predictions for the bootstrap test
              dump_preds_path=None):
 
-    # FIX 2: lấy tokenizer từ dataset object (ds ở vị trí cuối)
     if tokenizer_csv is not None:
-        # CHẾ ĐỘ PRE-SPLIT: đánh giá trên TOÀN BỘ data_path (=test.csv), KHÔNG
-        # re-split; vocab cố định trên tokenizer_csv (=trainval.csv) để khớp
-        # checkpoint đã train.
-        print(f"[data] Pre-split test: eval trên toàn bộ {data_path} | "
+        # Pre-split mode: evaluate the whole data_path (test.csv) with the vocabulary of
+        # tokenizer_csv (trainval.csv), the one the checkpoint was trained with
+        print(f"[data] Pre-split test: evaluating the whole file {data_path} | "
               f"tokenizer corpus={tokenizer_csv}")
         test_loader, vocab, pad_idx, word2idx, idx2word, ds = get_loader_for_csv(
             data_path, tokenizer_csv, len_in, len_out, num_workers, batch_size,
             vocab_size=size_vocab, min_freq=3, shuffle=False,
         )
     else:
-        # CHẾ ĐỘ CŨ (tương thích ngược): re-split data_path 60/20/20, lấy test nội bộ.
+        # Legacy mode: split data_path 60/20/20 and use the test part
         _, _, test_loader, vocab, pad_idx, word2idx, idx2word, _, ds = get_loaders(
             data_path, len_in, len_out, num_workers, batch_size,
             val_ratio=0.2, test_ratio=0.2, seed=42, min_freq=3, vocab_size=size_vocab
         )
     tokenizer = getattr(ds, "tokenizer", None)
     if tokenizer is None:
-        logger.warning("Tokenizer not found in dataset — ROUGE sẽ dùng fallback ids_to_text.")
+        logger.warning("Tokenizer not found in dataset — ROUGE falls back to ids_to_text.")
 
     emb_matrix = None
     if pretrained_vec_path is not None:
@@ -125,7 +104,7 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
             word2idx, pretrained_vec_path, d_model, pad_idx
         )
 
-    # FIX 4 + FIX 6: thêm use_copy=True; bật OntoKG để khớp checkpoint khi train có KG
+    # The architecture flags must match those used for training
     model = TransformerMTL(
         num_layers=num_layers, d_model=d_model, num_heads=num_heads, dff=dff,
         max_len_in=len_in, max_len_out=len_out, dropout=dropout,
@@ -139,7 +118,7 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
         mmoe_gate_temperature=mmoe_gate_temperature,
         mmoe_residual_scale=mmoe_residual_scale,
         use_mmoe=use_mmoe,
-        use_copy=True,    # FIX 4: phải khớp với lúc train
+        use_copy=True,
         use_ontokg=use_ontokg, kg_in_dim=768, kg_num_relations=9,
     )
     model = model.to(device)
@@ -148,13 +127,12 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
     model.load_state_dict(state, strict=False)
     model.eval()
 
-    # OntoKG: khởi tạo bridge (đọc đồ thị từ file)
     bridge = OntoKGBridge(
         d_model=d_model, enabled=use_ontokg,
         entity_emb_path=entity_emb_path, entity_idx_path=entity_idx_path,
     )
 
-    # OntoKG online/offline augmenter (trích + link entity từ chính văn bản test).
+    # Offline/online: extract and link entities from the test article itself
     augmenter = None
     if use_ontokg and test_mode in ("offline", "online"):
         from OntoKG.module10_online_inference import OnlineKGAugmenter
@@ -163,9 +141,9 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
             data_dir=_data_dir, entity_emb_path=entity_emb_path,
             entity_idx_path=entity_idx_path, device=okg_device or device,
         )
-        logger.info(f"OntoKG test_mode={test_mode}: dùng OnlineKGAugmenter (data_dir={_data_dir})")
+        logger.info(f"OntoKG test_mode={test_mode}: using OnlineKGAugmenter (data_dir={_data_dir})")
     elif use_ontokg:
-        logger.info(f"OntoKG test_mode={test_mode}: truy vấn KG tĩnh theo article_id.")
+        logger.info(f"OntoKG test_mode={test_mode}: static graph lookup by article_id.")
 
     scorer       = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], use_stemmer=False)
     rouge1_list  = []; rouge2_list = []; rougel_list = []
@@ -190,23 +168,20 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
             src    = src.to(device); tgt_sum = tgt_sum.to(device); labels = labels.to(device)
             B_cur  = src.size(0)
 
-            # OntoKG: subgraph cho cả batch.
-            #   - offline/online: dựng từ chính văn bản test (raw_texts) qua augmenter.
-            #   - static: truy vấn KG tĩnh theo article_id.
+            # Subgraphs of the batch: from the article text (offline/online) or by article_id (static)
             if augmenter is not None and raw_texts is not None:
                 kg_batch = augmenter.build_kg_batch(list(raw_texts), mode=test_mode)
             else:
                 kg_batch = (bridge.build_kg_batch(article_ids)
                             if (bridge is not None and article_ids is not None) else None)
 
-            # Đảm bảo target có SOS để tính loss chuẩn như lúc train
+            # The target must start with SOS, as in training
             tgt_sum_sos = ensure_decoder_sos(tgt_sum, model, device)
             out = model(inp=src, tar=tgt_sum_sos, labels=labels, task="both",
                         training=False, kg_batch=kg_batch)
             key_nll = out.get("key_nll", 0.0)
 
-            # FIX 3 + FIX 5: Beam search (auto-regressive, có copy mechanism)
-            # Fallback đúng: dùng greedy_decode_batch thay vì teacher-forced argmax
+            # Beam search; greedy decoding if it fails
             gen_ids_list = None
             try:
                 gen_ids_list = model.beam_search_generate_batch(
@@ -217,7 +192,6 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
             except Exception as e:
                 logger.debug(f"Beam search failed → fallback greedy: {e}")
                 try:
-                    # FIX 5: dùng greedy auto-regressive (không phải teacher-forced argmax)
                     gen_ids_list = model.greedy_decode_batch(src, max_len=model.max_len_out,
                                                              kg_batch=kg_batch)
                 except Exception as e2:
@@ -243,20 +217,17 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
 
                 subword_len = len(token_maps[i]) if token_maps is not None else src.size(1)
 
-                # FIX 2: reference text dùng tokenizer.decode()
                 ref_ids  = tgt_np[i].tolist()
                 ref_text = _decode_ids_to_text(
                     ref_ids, tokenizer, idx2word, pad_idx, model.cls_idx, model.sep_idx
                 )
 
-                # FIX 2: predicted text dùng tokenizer.decode()
                 gen_seq  = gen_ids_list[i] if i < len(gen_ids_list) else []
                 pred_ids = list(gen_seq) if isinstance(gen_seq, (list, tuple, np.ndarray)) else []
                 pred_text = _decode_ids_to_text(
                     pred_ids, tokenizer, idx2word, pad_idx, model.cls_idx, model.sep_idx
                 )
 
-                # ROUGE
                 _r1 = _r2 = _rl = 0.0
                 try:
                     score = scorer.score(ref_text, pred_text)
@@ -269,7 +240,7 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
                 except Exception as e:
                     logger.debug(f"ROUGE scoring failed sample {i}: {e}")
 
-                # KEY: map subword → word-level
+                # Keyphrases: subword tags -> word-level phrases
                 if key_decoded is not None:
                     sub_pred = [int(x) for x in key_decoded[i][:subword_len]]
                 else:
@@ -311,7 +282,6 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
                                          "r1": _r1, "r2": _r2, "rl": _rl})
                 n_samples += 1
 
-            # FIX 4: tính summary loss dùng _compute_summary_loss (hỗ trợ copy)
             batch_sum_loss = float(
                 _compute_summary_loss(
                     out, tgt_sum_sos, pad_idx, ignore_index,
@@ -326,12 +296,11 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
     if augmenter is not None:
         augmenter.close()
 
-    # Dump dự đoán từng mẫu (keyphrase set + ROUGE) để bootstrap ngoại tuyến.
     if dump_preds_path and dump_records is not None:
         import pickle as _pkl
         with open(dump_preds_path, "wb") as _f:
             _pkl.dump({"model": path_weight, "records": dump_records}, _f)
-        logger.info(f"Đã ghi {len(dump_records)} dự đoán/mẫu → {dump_preds_path}")
+        logger.info(f"Wrote {len(dump_records)} predictions -> {dump_preds_path}")
 
     elapsed = time.time() - start
     logger.info(f"Evaluation finished in {elapsed:.1f}s on {n_samples} samples.")

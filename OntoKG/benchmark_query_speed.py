@@ -1,28 +1,21 @@
-# benchmark_query_speed.py
-"""
-Thí nghiệm TỐC ĐỘ TRUY VẤN OntoKG theo 3 mức độ phức tạp (cho bài báo):
+"""Query speed on OntoKG at three levels of difficulty.
 
-  L1 — Quan hệ TRỰC TIẾP  : cho entity a, trả về mọi (r, b) với cạnh a --r--> b.
-  L2 — Quan hệ GIÁN TIẾP  : cho entity a, trả về mọi c đạt được đúng 2 bước
-                            a -> b -> c (loại c là láng giềng trực tiếp, c != a).
-  L3 — Quan hệ PHỨC TẠP   : cho cặp (a, f) KHÔNG có đường đi trong <= DEPTH bước,
-                            truy vấn phải duyệt cạn không gian tìm kiếm (BFS
-                            depth-capped) rồi kết luận "không có quan hệ"
-                            — trường hợp xấu nhất (worst case).
+  L1, direct   : for an entity a, return every (r, b) with an edge a --r--> b.
+  L2, indirect : for an entity a, return every c reached in exactly two steps a -> b -> c.
+  L3, no path  : for a pair (a, f) with no path of at most DEPTH steps, search the whole
+                 neighbourhood (depth-limited BFS) and return "no relation": the worst case.
 
-So sánh 3 phương pháp trên CÙNG tập truy vấn:
-  1) NaiveScan  — quét tuyến tính danh sách triple (không index), đại diện cho
-                  truy vấn trực tiếp trên file/CSV.
-  2) LocalIndex — index kề (hash adjacency) trong RAM: phương pháp của OntoKG
-                  (LocalKGRetriever, không cần database).
-  3) NetworkX   — thư viện đồ thị phổ biến (MultiDiGraph), tham chiếu.
+Methods, on the same queries:
+  1) NaiveScan  : linear scan of the triple list, without an index
+  2) LocalIndex : hash adjacency index in memory, the method of OntoKG (LocalKGRetriever)
+  3) NetworkX   : MultiDiGraph, for reference
 
-Chỉ số: mean / median / P95 / P99 latency (ms), throughput (QPS), kích thước
-kết quả trung bình. Seed cố định (42) để tái lập.
+Reports mean / median / P95 / P99 latency (ms), queries per second and mean result size.
+Seed 42.
 
-Chạy:  python OntoKG/benchmark_query_speed.py [--n 1000] [--n-naive 20]
-                                              [--depth 3] [--rebuild]
-Kết quả ghi vào Results_Score/kg_query_benchmark.txt (+ .csv).
+Usage:  python OntoKG/benchmark_query_speed.py [--n 1000] [--n-naive 20]
+                                               [--depth 3] [--rebuild]
+Output: Results_Score/kg_query_benchmark.txt (+ .csv)
 """
 import argparse
 import json
@@ -45,15 +38,13 @@ OUT_CSV       = BASE_DIR / "Results_Score" / "kg_query_benchmark.csv"
 SEM_SET       = set(SEMANTIC_RELATIONS)
 
 
-# ────────────────────────────────────────────────────────────────
-#  1) Nạp KG (chỉ cạnh ngữ nghĩa entity-entity), cache cho lần sau
-# ────────────────────────────────────────────────────────────────
+# 1) Load the graph (entity-entity edges only), cached for later runs
 def load_graph(rebuild=False):
     if CACHE_PKL.exists() and not rebuild:
         print(f"[load] cache: {CACHE_PKL}")
         with open(CACHE_PKL, "rb") as f:
             return pickle.load(f)
-    print(f"[load] quét {TRIPLES_JSONL} (một lần, sẽ cache)...")
+    print(f"[load] reading {TRIPLES_JSONL} (once, then cached)...")
     triples = []
     t0 = time.time()
     with open(TRIPLES_JSONL, "r", encoding="utf-8") as f:
@@ -66,7 +57,7 @@ def load_graph(rebuild=False):
             if h and tl and r in SEM_SET:
                 triples.append((h, r, tl))
             if ln % 2_000_000 == 0:
-                print(f"  ... {ln:,} dòng, {len(triples):,} cạnh ngữ nghĩa ({time.time()-t0:.0f}s)")
+                print(f"  ... {ln:,} lines, {len(triples):,} semantic edges ({time.time()-t0:.0f}s)")
     adj = defaultdict(list)
     nodes = set()
     for h, r, tl in triples:
@@ -78,15 +69,13 @@ def load_graph(rebuild=False):
     CACHE_PKL.parent.mkdir(parents=True, exist_ok=True)
     with open(CACHE_PKL, "wb") as f:
         pickle.dump(data, f, protocol=4)
-    print(f"[load] xong {time.time()-t0:.0f}s — cache: {CACHE_PKL}")
+    print(f"[load] done in {time.time()-t0:.0f}s — cache: {CACHE_PKL}")
     return data
 
 
-# ────────────────────────────────────────────────────────────────
-#  2) Ba phương pháp truy vấn (cùng ngữ nghĩa, khác cấu trúc dữ liệu)
-# ────────────────────────────────────────────────────────────────
+# 2) Query methods
 class LocalIndex:
-    """Index kề hash trong RAM — phương pháp của OntoKG."""
+    """Hash adjacency index in memory, the method of OntoKG."""
     name = "LocalIndex (OntoKG)"
 
     def __init__(self, data):
@@ -121,8 +110,8 @@ class LocalIndex:
 
 
 class NaiveScan:
-    """Quét tuyến tính danh sách triple — baseline 'không index'."""
-    name = "NaiveScan (không index)"
+    """Linear scan of the triple list (no index)."""
+    name = "NaiveScan (no index)"
 
     def __init__(self, data):
         self.triples = data["triples"]
@@ -133,7 +122,7 @@ class NaiveScan:
     def l2(self, a):
         direct = {t for h, _, t in self.triples if h == a}
         out = set()
-        for h, _, t in self.triples:          # quét lần 2
+        for h, _, t in self.triples:  # second scan
             if h in direct and t != a and t not in direct:
                 out.add(t)
         return out
@@ -141,7 +130,7 @@ class NaiveScan:
     def l3(self, a, f, depth):
         frontier = {a}
         visited = {a}
-        for _ in range(depth):                # mỗi bước sâu = 1 lần quét
+        for _ in range(depth):  # one scan per step
             nxt = set()
             for h, _, t in self.triples:
                 if h in frontier and t not in visited:
@@ -156,7 +145,7 @@ class NaiveScan:
 
 
 class NXGraph:
-    """NetworkX MultiDiGraph — thư viện đồ thị phổ biến, tham chiếu."""
+    """NetworkX MultiDiGraph, for reference."""
     name = "NetworkX 3.x"
 
     def __init__(self, data):
@@ -190,9 +179,7 @@ class NXGraph:
         return f in lengths
 
 
-# ────────────────────────────────────────────────────────────────
-#  3) Sinh tập truy vấn (dùng CHUNG cho mọi phương pháp)
-# ────────────────────────────────────────────────────────────────
+# 3) Queries (shared by all methods)
 def build_query_sets(data, n, depth, rng):
     adj, nodes = data["adj"], data["nodes"]
     heads = [h for h, lst in adj.items() if lst]
@@ -218,19 +205,17 @@ def build_query_sets(data, n, depth, rng):
     return q1, q2, q3
 
 
-# ────────────────────────────────────────────────────────────────
-#  4) Đo thời gian
-# ────────────────────────────────────────────────────────────────
+# 4) Timing
 def bench(fn, queries, unpack=False):
     lat, sizes = [], []
     for q in queries:
         t0 = time.perf_counter()
         res = fn(*q) if unpack else fn(q)
-        lat.append((time.perf_counter() - t0) * 1000.0)   # ms
+        lat.append((time.perf_counter() - t0) * 1000.0)  # ms
         try:
             sizes.append(len(res))
         except TypeError:
-            sizes.append(0)                                # bool (L3)
+            sizes.append(0)  # boolean result (L3)
     stats = {
         "n": len(lat),
         "mean": statistics.fmean(lat),
@@ -245,10 +230,10 @@ def bench(fn, queries, unpack=False):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--n", type=int, default=1000, help="số truy vấn mỗi mức (index/NX)")
-    ap.add_argument("--n-naive", type=int, default=20, help="số truy vấn cho NaiveScan (chậm)")
-    ap.add_argument("--depth", type=int, default=3, help="độ sâu BFS tối đa cho L3")
-    ap.add_argument("--rebuild", action="store_true", help="bỏ cache, quét lại triples")
+    ap.add_argument("--n", type=int, default=1000, help="queries per level (index/NetworkX)")
+    ap.add_argument("--n-naive", type=int, default=20, help="queries for NaiveScan (slow)")
+    ap.add_argument("--depth", type=int, default=3, help="maximum BFS depth for L3")
+    ap.add_argument("--rebuild", action="store_true", help="ignore the cache and read the triples again")
     ap.add_argument("--skip-naive", action="store_true")
     ap.add_argument("--skip-nx", action="store_true")
     args = ap.parse_args()
@@ -260,16 +245,16 @@ def main():
     for _, r, _ in data["triples"]:
         rel_hist[r] += 1
     avg_deg = n_edges / max(1, len(data["adj"]))
-    print(f"[KG] {n_nodes:,} entity | {n_edges:,} cạnh ngữ nghĩa | "
+    print(f"[KG] {n_nodes:,} entities | {n_edges:,} semantic edges | "
           f"out-degree TB (head) = {avg_deg:.2f}")
 
-    print(f"[query] sinh tập truy vấn (n={args.n}, depth={args.depth})...")
+    print(f"[query] generating queries (n={args.n}, depth={args.depth})...")
     q1, q2, q3 = build_query_sets(data, args.n, args.depth, rng)
-    print(f"[query] L1={len(q1)} | L2={len(q2)} | L3={len(q3)} cặp không-quan-hệ")
+    print(f"[query] L1={len(q1)} | L2={len(q2)} | L3={len(q3)} pairs without a path")
 
     methods = [LocalIndex(data)]
     if not args.skip_nx:
-        print("[setup] dựng NetworkX graph...")
+        print("[setup] building the NetworkX graph...")
         methods.append(NXGraph(data))
     if not args.skip_naive:
         methods.append(NaiveScan(data))
@@ -279,24 +264,24 @@ def main():
         is_naive = isinstance(m, NaiveScan)
         k = args.n_naive if is_naive else args.n
         for level, queries, fn, unpack in [
-            ("L1 trực tiếp",  q1[:k], m.l1, False),
-            ("L2 gián tiếp",  q2[:k], m.l2, False),
-            ("L3 không-qh",   [(a, f, args.depth) for a, f in q3[:k]], m.l3, True),
+            ("L1 direct",  q1[:k], m.l1, False),
+            ("L2 indirect",  q2[:k], m.l2, False),
+            ("L3 no path",   [(a, f, args.depth) for a, f in q3[:k]], m.l3, True),
         ]:
             print(f"[bench] {m.name:26s} | {level} (n={len(queries)}) ...", flush=True)
             s = bench(fn, queries, unpack=unpack)
             rows.append((m.name, level, s))
 
-    # ── In bảng + ghi file ──
-    header = (f"{'Phương pháp':28s} {'Mức truy vấn':14s} {'n':>5s} "
+    # Print the table and write the files
+    header = (f"{'Method':28s} {'Query level':14s} {'n':>5s} "
               f"{'mean(ms)':>9s} {'median':>8s} {'P95':>8s} {'P99':>8s} "
-              f"{'QPS':>10s} {'|kq|TB':>7s}")
+              f"{'QPS':>10s} {'size':>7s}")
     lines = [
         "=" * len(header),
-        "BENCHMARK TỐC ĐỘ TRUY VẤN OntoKG (3 mức độ phức tạp)",
-        f"KG: {n_nodes:,} entity, {n_edges:,} cạnh ngữ nghĩa "
+        "OntoKG QUERY SPEED (3 levels of difficulty)",
+        f"KG: {n_nodes:,} entities, {n_edges:,} semantic edges "
         f"({', '.join(f'{r}:{c:,}' for r, c in sorted(rel_hist.items(), key=lambda x: -x[1]))})",
-        f"L3 BFS depth <= {args.depth}; seed=42; máy: CPU (không GPU)",
+        f"L3 BFS depth <= {args.depth}; seed=42; CPU only",
         "=" * len(header),
         header,
         "-" * len(header),

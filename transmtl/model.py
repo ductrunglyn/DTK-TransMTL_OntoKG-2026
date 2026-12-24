@@ -1,4 +1,3 @@
-# TransMTL.py  (đã tích hợp OntoKG + bỏ synonym)
 import math
 import numpy as np
 import torch
@@ -6,10 +5,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchcrf import CRF
 
-# OntoKG components (additive — kg_batch=None thì chạy như baseline)
+# OntoKG components (with kg_batch=None the model runs as the baseline)
 from .fusion import GraphEncoder, GatedFusion, GatedKGDecoderFusion, encode_kg_batch
 
-# ----------------- Utilities -----------------
+# Utilities
 def create_masks(inp, tar, pad_idx=0, device=None):
     if device is None:
         device = inp.device
@@ -39,7 +38,7 @@ class PositionalEncoding(nn.Module):
         return self.dropout(x)
 
 
-# ----------------- Transformer Blocks -----------------
+# Transformer blocks
 class MultiHeadAttention(nn.Module):
     def __init__(self, d_model, num_heads):
         super().__init__()
@@ -161,7 +160,7 @@ class Decoder_Sum(nn.Module):
         return out, last_cross_attn
 
 
-# ----------------- Copy Gate -----------------
+# Copy gate
 class CopyGate(nn.Module):
     def __init__(self, d_model):
         super().__init__()
@@ -172,7 +171,7 @@ class CopyGate(nn.Module):
         return torch.sigmoid(self.linear(gate_input))
 
 
-# ----------------- MMoE -----------------
+# MMoE
 class MMoE(nn.Module):
     def __init__(self, input_dim, num_experts=4, expert_hidden=None, num_tasks=2,
                  gate_hidden=None, dropout=0.0, use_residual=True,
@@ -226,7 +225,7 @@ class MMoE(nn.Module):
         return task_outputs
 
 
-# ----------------- Main Model -----------------
+# Main model
 class TransformerMTL(nn.Module):
     def __init__(
         self,
@@ -240,13 +239,13 @@ class TransformerMTL(nn.Module):
         mmoe_gate_temperature=1.0, mmoe_residual_scale=0.1,
         use_mmoe=True,
         use_copy=True,
-        use_ontokg=False,        # OntoKG: bật tích hợp đồ thị tri thức
-        kg_in_dim=768,           # chiều embedding entity (từ Module 7)
-        kg_num_relations=9,      # số loại quan hệ ngữ nghĩa
+        use_ontokg=False,  # fuse the knowledge graph
+        kg_in_dim=768,  # entity embedding size (module 7)
+        kg_num_relations=9,  # number of semantic relation types
     ):
         super().__init__()
         if word2idx is None or idx2word is None:
-            raise ValueError("TransformerMTL yêu cầu word2idx và idx2word.")
+            raise ValueError("TransformerMTL needs word2idx and idx2word.")
 
         self.word2idx   = word2idx
         self.idx2word   = idx2word
@@ -276,10 +275,10 @@ class TransformerMTL(nn.Module):
 
         self.pos_encoding = PositionalEncoding(d_model, dropout, max_len=max_len_in)
 
-        # 2. Shared Encoder
+        # 2. Shared encoder
         self.encoder = Encoder(num_layers, d_model, num_heads, dff, max_len_in, dropout)
 
-        # 2b. OntoKG components (additive)
+        # OntoKG components
         self.use_ontokg = use_ontokg
         if use_ontokg:
             self.graph_encoder = GraphEncoder(
@@ -287,9 +286,7 @@ class TransformerMTL(nn.Module):
                 num_relations=kg_num_relations, dropout=dropout,
             )
             self.gated_fusion = GatedFusion(d_model, num_heads=num_heads, dropout=dropout)
-            # NEW (ph5): fusion KG -> DECODER cho task SUMMARY. Nhánh key đã
-            # tốt (ph4 F1 0.4793 > baseline) nên giữ nguyên; đây là điểm bơm
-            # ngữ nghĩa OntoKG vào quá trình SINH tóm tắt.
+            # Fusion into the summary decoder; gated_fusion above serves the keyphrase branch
             self.kg_sum_fusion = GatedKGDecoderFusion(d_model, num_heads=num_heads, dropout=dropout)
             print("Model: OntoKG fusion ENABLED (key-branch + summary-decoder).")
         else:
@@ -315,7 +312,6 @@ class TransformerMTL(nn.Module):
         self.decoder_sum    = Decoder_Sum(num_layers, d_model, num_heads, dff, max_len_out, dropout)
         self.final_sum_proj = nn.Linear(d_model, self.vocab_size)
 
-        # Copy Gate
         if self.use_copy:
             self.copy_gate = CopyGate(d_model)
             print("Model: Copy mechanism ENABLED.")
@@ -326,37 +322,31 @@ class TransformerMTL(nn.Module):
         self.final_key_proj = nn.Linear(d_model, num_key_labels)
         self.crf_decoder    = CRF(num_key_labels, batch_first=True)
 
-        # Xavier init
+        # Xavier initialisation
         for p in self.parameters():
             if p.dim() > 1 and p.requires_grad:
                 if id(p) == id(self.embedding.weight) and emb_matrix is not None:
                     continue
                 nn.init.xavier_uniform_(p)
 
-        # Vòng Xavier ở trên ghi đè zeros_ của gate → áp LẠI init gate cho
-        # fusion decoder (bias -1.5 ~ sigmoid 0.18: đủ mở để có gradient học,
-        # bài học ph6: bias -3 bị chết đói gradient, 131 epoch không nhích).
-        # KHÔNG đụng gated_fusion (nhánh key) để giữ nguyên hành vi ph4 đã tốt.
+        # The Xavier loop above overwrites the gate initialisation of the decoder fusion,
+        # so set it again (bias -1.5).
         if self.kg_sum_fusion is not None:
             import os as _os
             nn.init.zeros_(self.kg_sum_fusion.gate.weight)
             nn.init.constant_(self.kg_sum_fusion.gate.bias,
                               float(_os.environ.get("OKG_GATE_BIAS_SUM", "-1.5")))
 
-    # ------------------------------------------------------------------ #
-    #  OntoKG fusion helper: H_tok + gated(cross_attn(H_tok, E_kg))      #
-    # ------------------------------------------------------------------ #
+    # OntoKG fusion helper
     def _encode_kg(self, kg_batch, device):
-        """Mã hoá subgraph OntoKG MỘT lần, dùng chung cho cả hai điểm fusion
-        (key-branch trong forward + summary-decoder trong forward/decode).
-        Trả về (E_kg, kg_mask) hoặc (None, None) khi tắt KG."""
+        """Encode the subgraphs once and share the result between both fusion points.
+        Returns (E_kg, kg_mask), or (None, None) when the graph is off.
+        """
         if self.use_ontokg and self.graph_encoder is not None and kg_batch is not None:
             return encode_kg_batch(self.graph_encoder, kg_batch, self.d_model, device)
         return None, None
 
-    # ------------------------------------------------------------------ #
-    #  Helper nội bộ: tính copy-augmented log-probs                      #
-    # ------------------------------------------------------------------ #
+    # Copy-augmented log-probabilities
     def _apply_copy(self, raw_logits, dec_out, cross_attn, tar_emb_pe, enc_out_sum, src):
         device = raw_logits.device
         B, T_dec, _ = raw_logits.size()
@@ -376,9 +366,7 @@ class TransformerMTL(nn.Module):
         final_probs = p_gen * vocab_probs + (1.0 - p_gen) * copy_dist
         return torch.log(final_probs.clamp(min=1e-9))
 
-    # ------------------------------------------------------------------ #
-    #  Forward                                                            #
-    # ------------------------------------------------------------------ #
+    # Forward pass
     def forward(self, inp, tar=None, labels=None, task="both", training=True, kg_batch=None):
         device           = inp.device
         enc_padding_mask = (inp == self.pad_idx).to(device).unsqueeze(1).unsqueeze(2)
@@ -399,16 +387,12 @@ class TransformerMTL(nn.Module):
             enc_out_sum = enc_out_shared
             enc_out_key = enc_out_shared
 
-        # 2b. Mã hoá subgraph OntoKG MỘT lần cho cả hai điểm fusion.
+        # Encode the subgraphs once for both fusion points
         E_kg, kg_mask = self._encode_kg(kg_batch, device)
 
-        # Fusion 1 — nhánh KEYPHRASE (sau MMoE), giữ nguyên như ph4 (đã tốt:
-        # F1 0.4793 > baseline 0.4490).
-        # DETACH (chống nhiễm backbone): giá trị forward y hệt fusion bình
-        # thường, nhưng gradient của key loss chảy vào backbone qua đường
-        # identity (enc_out_key gốc) như KHÔNG có fusion -> encoder/MMoE được
-        # huấn luyện sạch như baseline; chỉ GraphEncoder + GatedFusion học
-        # từ tín hiệu KG.
+        # Fusion 1, keyphrase branch. The forward value is that of normal fusion, but the
+        # keyphrase gradient reaches the backbone only through the identity path (detach),
+        # so the encoder and MMoE are trained as in the baseline.
         if E_kg is not None and self.gated_fusion is not None:
             _kg_view = enc_out_key.detach()
             enc_out_key = enc_out_key + (
@@ -432,10 +416,8 @@ class TransformerMTL(nn.Module):
                     look_ahead_mask=look_ahead_mask,
                     padding_mask=enc_padding_mask,
                 )
-                # Fusion 2 — nhánh SUMMARY (mới, ph5): bơm ngữ nghĩa entity vào
-                # trạng thái decoder (cross-attention + gate đóng, no-op lúc
-                # khởi tạo). E_kg.detach(): summary loss CHỈ train kg_sum_fusion,
-                # KHÔNG xê dịch GraphEncoder mà nhánh keyphrase đang dựa vào.
+                # Fusion 2, summary branch: add entity information to the decoder states.
+                # E_kg.detach(): the summary loss does not change GraphEncoder.
                 if E_kg is not None and self.kg_sum_fusion is not None:
                     dec_out = self.kg_sum_fusion(dec_out, E_kg.detach(), kg_mask)
                 raw_logits = self.final_sum_proj(dec_out)
@@ -446,7 +428,7 @@ class TransformerMTL(nn.Module):
                         raw_logits, dec_out, cross_attn, tar_emb_pe, enc_out_sum, inp
                     )
 
-        # 4. Keyword task (CRF)
+        # 4. Keyphrase task (CRF)
         if task in ["key", "both"]:
             key_emissions          = self.final_key_proj(enc_out_key)
             out["key_emissions"]   = key_emissions
@@ -474,9 +456,7 @@ class TransformerMTL(nn.Module):
 
         return out
 
-    # ------------------------------------------------------------------ #
-    #  Greedy auto-regressive decode                                      #
-    # ------------------------------------------------------------------ #
+    # Greedy auto-regressive decoding
     @torch.no_grad()
     def greedy_decode_batch(self, inp, max_len=None, kg_batch=None):
         if max_len is None:
@@ -490,8 +470,7 @@ class TransformerMTL(nn.Module):
         x = self.pos_encoding(x)
         enc_out_shared = self.encoder(x, training=False, mask=enc_padding_mask)
 
-        # OntoKG → SUMMARY (ph5): mã hoá subgraph một lần, fuse vào trạng thái
-        # decoder tại MỖI bước sinh (khớp với đường teacher-forcing lúc train).
+        # Same fusion as in training, applied at every decoding step
         E_kg, kg_mask = self._encode_kg(kg_batch, device)
 
         if self.use_mmoe:
@@ -558,9 +537,7 @@ class TransformerMTL(nn.Module):
             results.append(seq)
         return results
 
-    # ------------------------------------------------------------------ #
-    #  Beam Search với copy mechanism                                     #
-    # ------------------------------------------------------------------ #
+    # Beam search with the copy mechanism
     @torch.no_grad()
     def beam_search_generate_batch(self, inp, max_len, beam_size=4, len_penalty=0.6,
                                    n_gram_block=3, kg_batch=None):
@@ -573,8 +550,7 @@ class TransformerMTL(nn.Module):
         x = self.pos_encoding(x)
         enc_out_shared = self.encoder(x, training=False, mask=enc_padding_mask)
 
-        # OntoKG → SUMMARY (ph5): mã hoá subgraph một lần, nhân bản theo beam,
-        # fuse vào trạng thái decoder tại MỖI bước sinh (khớp lúc train).
+        # Same fusion as in training; the encoded graph is repeated for each beam
         E_kg, kg_mask = self._encode_kg(kg_batch, device)
         if E_kg is not None:
             E_kg    = E_kg.repeat_interleave(beam_size, dim=0)

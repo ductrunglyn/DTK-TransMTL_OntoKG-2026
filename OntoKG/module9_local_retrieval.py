@@ -1,17 +1,14 @@
-# module9_local_retrieval.py
-"""
-TRUY VAN SUBGRAPH tu file, khong can co so du lieu do thi.
+"""Subgraph retrieval from files; no graph database is needed.
 
-Doc thang cac artifact da sinh tren dia (Module 4 + Module 7) va dung
-chi muc trong bo nho, cung cap giao dien:
+Loads the outputs of modules 4 and 7 and indexes them in memory:
     get_article_subgraph(article_id) -> {uris, node_feat, edge_index, edge_type, labels}
     subgraph_to_torch(sg)            -> {x, edge_index, edge_type, uris, labels}
     close()
 
 Input:
-  entity_emb_path   : data/kge/entity_embeddings.pt   (N x 768, tu Module 7)
+  entity_emb_path   : data/kge/entity_embeddings.pt   (N x 768, module 7)
   entity_idx_path   : data/kge/entity_to_idx.json     (URI -> index)
-  triples_jsonl     : data/module4_triples.jsonl      (tu Module 4)
+  triples_jsonl     : data/module4_triples.jsonl      (module 4)
 
 Dependencies: torch, numpy
 """
@@ -41,8 +38,8 @@ if not LOGGER.handlers:
 
 ARTICLE_PREFIX = "http://transmtl.vn/article/"
 
-# Cac quan he ngu nghia (ten camelCase nhu trong module4_triples.jsonl).
-# KHONG doi thu tu: id quan he da duoc hoc trong checkpoint.
+# Semantic relations, named as in module4_triples.jsonl.
+# Do NOT change the order: checkpoints were trained with these relation ids.
 SEMANTIC_RELATIONS = [
     "occursAt", "occursOn", "organizedBy", "participatesIn",
     "locatedIn", "manages", "hasPart", "causedBy", "relatedTo",
@@ -50,55 +47,50 @@ SEMANTIC_RELATIONS = [
 RELATION_TO_ID = {rel: i for i, rel in enumerate(SEMANTIC_RELATIONS)}
 HAS_ENTITY_REL = "hasEntity"
 
-# ── Phase 1.2: LỌC KG trước khi fusion (giảm nhiễu) ─────────────
-# Chỉ đưa tri thức CHẤT LƯỢNG CAO vào model:
-#   - bỏ quan hệ ngữ nghĩa có confidence thấp,
-#   - bỏ entity "new" xuất hiện quá ít (count < MIN_ENTITY_COUNT),
-#     giữ entity wikidata/alias hoặc count đủ lớn.
-# Đặt FILTER_KG=False để tắt (quay về không lọc).
+# Graph filter: drop relations with low confidence and rare entities of source "new".
+# Set FILTER_KG = False to turn it off.
 FILTER_KG        = True
-MIN_EDGE_CONF    = 0.5     # quan hệ ngữ nghĩa: bỏ nếu confidence < ngưỡng
-MIN_ENTITY_COUNT = 2       # entity "new": bỏ nếu count < ngưỡng
-TRUSTED_SOURCES  = {"wikidata", "wikidata_alias"}   # luôn giữ, bất kể count
+MIN_EDGE_CONF    = 0.5  # drop a relation below this confidence
+MIN_ENTITY_COUNT = 2  # drop a "new" entity that occurs less often
+TRUSTED_SOURCES  = {"wikidata", "wikidata_alias"}  # always kept
 
 
 class LocalKGRetriever:
-    """Truy van subgraph theo article_id tu file, khong dung database."""
+    """Look up the subgraph of an article by article_id."""
 
     def __init__(self, entity_emb_path: str, entity_idx_path: str,
                  triples_jsonl: str, embedding_dim: int = 768):
         if not HAS_TORCH:
             raise RuntimeError("Can torch: pip install torch")
         self.dim = embedding_dim
-        # ── Bán kính truy hồi subgraph (ablation R0/R1/R2) ──────────────
-        #   OKG_SUBGRAPH_HOPS=1 (mặc định): entity trong bài + cạnh giữa chúng.
-        #   OKG_SUBGRAPH_HOPS=2: mở rộng 1 vòng láng giềng TIN CẬY từ KG nền
-        #     (tối đa OKG_HOP2_MAX_NEIGHBORS láng giềng/nút, chống hub nổ subgraph).
+        # Subgraph radius:
+        #   OKG_SUBGRAPH_HOPS=1 (default): the entities of the article and the edges between them
+        #   OKG_SUBGRAPH_HOPS=2: also trusted neighbours, at most OKG_HOP2_MAX_NEIGHBORS per node
         import os as _os
         self.subgraph_hops = int(_os.environ.get("OKG_SUBGRAPH_HOPS", "1"))
         self.hop2_max_nb   = int(_os.environ.get("OKG_HOP2_MAX_NEIGHBORS", "5"))
         if self.subgraph_hops >= 2:
-            LOGGER.info("Subgraph radius = %d hops (max %d láng giềng/nút)",
+            LOGGER.info("Subgraph radius = %d hops (max %d neighbours per node)",
                         self.subgraph_hops, self.hop2_max_nb)
 
-        # ── 1) Embedding matrix + URI -> index ──────────────────
+        # 1) Embedding matrix and URI -> index
         emb_path, idx_path = Path(entity_emb_path), Path(entity_idx_path)
         if not emb_path.exists():
-            raise FileNotFoundError(f"Khong thay entity_embeddings.pt: {emb_path}")
+            raise FileNotFoundError(f"entity_embeddings.pt not found: {emb_path}")
         if not idx_path.exists():
-            raise FileNotFoundError(f"Khong thay entity_to_idx.json: {idx_path}")
+            raise FileNotFoundError(f"entity_to_idx.json not found: {idx_path}")
         mat = torch.load(str(emb_path), map_location="cpu")
         self.emb = mat.numpy().astype(np.float32) if hasattr(mat, "numpy") else np.asarray(mat, np.float32)
         with open(idx_path, "r", encoding="utf-8") as f:
             self.uri_to_idx: Dict[str, int] = json.load(f)
-        LOGGER.info("Local KG: nap embedding %s, %d URI", self.emb.shape, len(self.uri_to_idx))
+        LOGGER.info("Local KG: loaded embeddings %s, %d URIs", self.emb.shape, len(self.uri_to_idx))
 
-        # ── 2) Mot lan quet triples: article->entities & canh ngu nghia ──
+        # 2) One pass over the triples: article -> entities, and semantic edges
         tri_path = Path(triples_jsonl)
         if not tri_path.exists():
-            raise FileNotFoundError(f"Khong thay module4_triples.jsonl: {tri_path}")
+            raise FileNotFoundError(f"module4_triples.jsonl not found: {tri_path}")
         self.article_entities: Dict[str, List[str]] = defaultdict(list)
-        self.edges_by_head: Dict[str, List[tuple]] = defaultdict(list)  # head -> [(tail, rel_id)]
+        self.edges_by_head: Dict[str, List[tuple]] = defaultdict(list)  # head -> [(tail, relation id)]
         n_he = n_sem = 0
         with open(tri_path, "r", encoding="utf-8") as f:
             for line in f:
@@ -113,17 +105,15 @@ class LocalKGRetriever:
                     self.article_entities[h[len(ARTICLE_PREFIX):]].append(tl)
                     n_he += 1
                 elif rel in RELATION_TO_ID:
-                    # Phase 1.2: bỏ cạnh ngữ nghĩa confidence thấp
                     if FILTER_KG and float(t.get("confidence", 1.0)) < MIN_EDGE_CONF:
                         continue
                     self.edges_by_head[h].append((tl, RELATION_TO_ID[rel]))
                     n_sem += 1
-        LOGGER.info("Local KG: %d bai, %d canh hasEntity, %d canh ngu nghia",
+        LOGGER.info("Local KG: %d articles, %d hasEntity edges, %d semantic edges",
                     len(self.article_entities), n_he, n_sem)
 
-        # ── 3) Phase 1.2: tập URI TIN CẬY (lọc entity nhiễu) ──────
-        # trusted = entity wikidata/alias HOẶC count >= MIN_ENTITY_COUNT.
-        # None => không lọc node (nếu FILTER_KG tắt hoặc thiếu entity_index).
+        # 3) Trusted URIs: from Wikidata/aliases, or with count >= MIN_ENTITY_COUNT.
+        # None means that nodes are not filtered.
         self.trusted = None
         if FILTER_KG:
             ent_index_path = tri_path.parent / "kg" / "entity_index.pkl"
@@ -140,18 +130,17 @@ class LocalKGRetriever:
                         if src in TRUSTED_SOURCES or int(cnt) >= MIN_ENTITY_COUNT:
                             trusted.add(uri)
                     self.trusted = trusted
-                    LOGGER.info("Local KG: loc entity -> %d/%d URI tin cay (count>=%d hoac wikidata)",
+                    LOGGER.info("Local KG: entity filter -> %d/%d trusted URIs (count>=%d or wikidata)",
                                 len(trusted), len(ent_index), MIN_ENTITY_COUNT)
                 except Exception as e:
-                    LOGGER.warning("Khong doc duoc entity_index de loc (bo qua loc node): %s", e)
+                    LOGGER.warning("Could not read entity_index; nodes are not filtered: %s", e)
             else:
-                LOGGER.warning("Khong thay %s -> bo qua loc node (van loc canh theo confidence).",
+                LOGGER.warning("%s not found: nodes are not filtered (edges still are).",
                                ent_index_path)
 
     def close(self):
         pass
 
-    # ──────────────────────────────────────────────────────────
     def _empty_subgraph(self) -> Dict[str, Any]:
         return {
             "uris": [], "node_feat": np.zeros((0, self.dim), dtype=np.float32),
@@ -160,23 +149,23 @@ class LocalKGRetriever:
         }
 
     def get_article_subgraph(self, article_id: str) -> Dict[str, Any]:
-        """Tra ve subgraph 1 bai bao."""
+        """Return the subgraph of one article."""
         ents = self.article_entities.get(str(article_id))
         if not ents:
             return self._empty_subgraph()
 
-        # Node: entity duy nhat cua bai, giu thu tu xuat hien
+        # Nodes: unique entities of the article, in order of appearance
         seen, uris = set(), []
         for u in ents:
             if u not in seen:
                 seen.add(u); uris.append(u)
-        # Phase 1.2: chi giu entity TIN CAY (bo entity "new" count=1 nhieu)
+        # Keep trusted entities only
         if self.trusted is not None:
             uris = [u for u in uris if u in self.trusted]
             if not uris:
                 return self._empty_subgraph()
 
-        # R2: mo rong 1 vong lang gieng tin cay tu KG nen (ablation ban kinh)
+        # Two hops: add trusted neighbours
         if self.subgraph_hops >= 2:
             base = list(uris)
             in_set = set(uris)
@@ -198,7 +187,7 @@ class LocalKGRetriever:
             if j is not None and 0 <= j < self.emb.shape[0]:
                 feat[i] = self.emb[j]
 
-        # Canh: quan he ngu nghia giua cac node trong bai (dedup)
+        # Edges: semantic relations between these nodes, without duplicates
         heads, tails, etypes, edge_seen = [], [], [], set()
         for u in uris:
             for tl, rid in self.edges_by_head.get(u, ()):  # noqa
@@ -215,7 +204,7 @@ class LocalKGRetriever:
         return {
             "uris": uris, "node_feat": feat,
             "edge_index": edge_index, "edge_type": edge_type,
-            "labels": [""] * len(uris),   # model khong dung labels
+            "labels": [""] * len(uris),  # not used by the model
         }
 
     def subgraph_to_torch(self, sg: Dict[str, Any]):

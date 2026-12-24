@@ -1,20 +1,16 @@
-# module5_kg_construction.py
-"""
-Module 5: Knowledge Graph Construction
+"""Module 5: Knowledge Graph Construction
 Input : ./data/module3_entity_linked.jsonl   (entities + URIs)
-        ./data/module4_triples.jsonl         (tất cả triple)
+        ./data/module4_triples.jsonl         (all triples)
 
 Output:
-  ./data/kg/kg_global.ttl          RDF Turtle — lưu trữ chính thức
-  ./data/kg/kg_networkx.pkl        NetworkX MultiDiGraph — tính toán graph
-  ./data/kg/entity_index.pkl       dict: uri → {embedding, info, stats}
-  ./data/kg/pykeen_triples.tsv     TSV 3 cột: head \t relation \t tail  (cho Module 7)
-  ./data/kg/kg_stats.json          Thống kê tổng quan
+  ./data/kg/kg_global.ttl          RDF Turtle
+  ./data/kg/kg_networkx.pkl        NetworkX MultiDiGraph
+  ./data/kg/entity_index.pkl       dict: uri -> {embedding, info, stats}
+  ./data/kg/pykeen_triples.tsv     3 columns: head, relation, tail (for module 7)
+  ./data/kg/kg_stats.json          summary statistics
 
-Luồng xử lý:
-  Pass 1 → Đọc module3_entity_linked.jsonl, xây entity_index
-  Pass 2 → Đọc module4_triples.jsonl, xây RDF graph + NetworkX + TSV
-  Pass 3 → Tính thống kê, lưu tất cả
+Pass 1 reads the entities and builds the entity index; pass 2 reads the triples and builds
+the RDF graph, the NetworkX graph and the TSV file; the statistics are computed last.
 """
 from __future__ import annotations
 
@@ -28,7 +24,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import networkx as nx
 import numpy as np
 
-# rdflib
 try:
     from rdflib import Graph, Literal, Namespace, URIRef
     from rdflib.namespace import OWL, RDF, RDFS, XSD
@@ -36,11 +31,8 @@ try:
 except ImportError:
     HAS_RDFLIB = False
     LOGGER_TEMP = logging.getLogger("module5")
-    LOGGER_TEMP.warning("rdflib không được cài — RDF output bị tắt. pip install rdflib")
+    LOGGER_TEMP.warning("rdflib is not installed: RDF output is disabled. pip install rdflib")
 
-# ──────────────────────────────────────────────────────────
-# Logging
-# ──────────────────────────────────────────────────────────
 LOGGER = logging.getLogger("module5_kg_construction")
 if not LOGGER.handlers:
     LOGGER.setLevel(logging.INFO)
@@ -48,34 +40,23 @@ if not LOGGER.handlers:
     h.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
     LOGGER.addHandler(h)
 
-# ──────────────────────────────────────────────────────────
-# Namespace
-# ──────────────────────────────────────────────────────────
+# Namespaces
 BASE_ONTO    = "http://transmtl.vn/onto/"
 BASE_ENT     = "http://transmtl.vn/ent/"
 BASE_ARTICLE = "http://transmtl.vn/article/"
 BASE_TOPIC   = "http://transmtl.vn/onto/topic/"
 BASE_WD      = "http://www.wikidata.org/entity/"
 
-# ──────────────────────────────────────────────────────────
-# Quan hệ được bỏ qua khi export TSV cho KGE
-# (metadata triple không mang thông tin quan hệ ngữ nghĩa)
-# ──────────────────────────────────────────────────────────
+# Metadata relations left out of the TSV file for graph embedding
 SKIP_RELATIONS_FOR_KGE = {"rdf:type", "hasEntity"}
 
 
-# ──────────────────────────────────────────────────────────
-# Entity Index
-# ──────────────────────────────────────────────────────────
+# Entity index
 class EntityIndex:
-    """
-    Lưu trữ thông tin từng entity:
-      - uri → embedding (numpy)
-      - uri → metadata (surface, label, uri_source, wikidata_id, count)
-      - uri → surface_forms (set)
+    """Information about each entity: embedding, metadata (surface, label, uri_source,
+    wikidata_id, count) and surface forms.
 
-    Khi entity xuất hiện nhiều lần, embedding được cập nhật bằng
-    running average (tránh lưu lại toàn bộ embedding).
+    The embedding of an entity seen several times is a running average.
     """
 
     def __init__(self):
@@ -84,7 +65,7 @@ class EntityIndex:
         self._info:       Dict[str, Dict[str, Any]] = {}
         self._surfaces:   Dict[str, set]          = {}
 
-    # ── Cập nhật entity ─────────────────────────────────────
+    # --- Update ---
     def update(self, entity: Dict[str, Any]):
         uri = entity.get("uri")
         if not uri:
@@ -93,7 +74,7 @@ class EntityIndex:
         emb_list = entity.get("embedding")
         surface  = entity.get("surface") or entity.get("concept", "")
 
-        # Running average embedding
+        # Running average of the embedding
         if emb_list is not None:
             emb = np.array(emb_list, dtype=np.float32)
             if uri in self._embeddings:
@@ -103,7 +84,7 @@ class EntityIndex:
                 self._embeddings[uri] = emb
             self._counts[uri] = self._counts.get(uri, 0) + 1
 
-        # Metadata (lấy lần đầu tiên gặp)
+        # Metadata of the first occurrence
         if uri not in self._info:
             self._info[uri] = {
                 "uri":        uri,
@@ -118,7 +99,7 @@ class EntityIndex:
         if surface:
             self._surfaces[uri].add(surface)
 
-    # ── Tra cứu ─────────────────────────────────────────────
+    # --- Lookup ---
     def get_embedding(self, uri: str) -> Optional[np.ndarray]:
         return self._embeddings.get(uri)
 
@@ -138,7 +119,7 @@ class EntityIndex:
     def n_entities(self) -> int:
         return len(self._info)
 
-    # ── Lưu / tải ────────────────────────────────────────────
+    # --- Save / load ---
     def save(self, path: str):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         serializable = {}
@@ -168,11 +149,9 @@ class EntityIndex:
         return idx
 
 
-# ──────────────────────────────────────────────────────────
-# RDF Builder
-# ──────────────────────────────────────────────────────────
+# RDF builder
 class RDFBuilder:
-    """Xây dựng RDF graph bằng rdflib."""
+    """Build the RDF graph with rdflib."""
 
     def __init__(self):
         if not HAS_RDFLIB:
@@ -180,7 +159,6 @@ class RDFBuilder:
             return
 
         self.graph = Graph()
-        # Khai báo namespace
         self.ONTO    = Namespace(BASE_ONTO)
         self.ENT     = Namespace(BASE_ENT)
         self.ARTICLE = Namespace(BASE_ARTICLE)
@@ -197,7 +175,7 @@ class RDFBuilder:
         self.graph.bind("rdfs",    RDFS)
 
     def _to_uref(self, uri: str) -> Optional[URIRef]:
-        """Chuyển URI string → rdflib URIRef."""
+        """URI string -> rdflib URIRef."""
         if not uri or not uri.startswith("http"):
             return None
         try:
@@ -206,13 +184,13 @@ class RDFBuilder:
             return None
 
     def _relation_to_uref(self, relation: str) -> Optional[URIRef]:
-        """Chuyển relation name → URIRef."""
+        """Relation name -> URIRef."""
         if not HAS_RDFLIB:
             return None
         if relation == "rdf:type":
             return RDF.type
         if ":" in relation:
-            # Đã là prefixed URI
+            # Already a prefixed URI
             return URIRef(relation)
         return URIRef(f"{BASE_ONTO}{relation}")
 
@@ -234,7 +212,7 @@ class RDFBuilder:
 
     def save(self, path: str):
         if not HAS_RDFLIB or self.graph is None:
-            LOGGER.warning("rdflib không khả dụng — bỏ qua lưu RDF.")
+            LOGGER.warning("rdflib is not available: RDF file not saved.")
             return
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.graph.serialize(destination=path, format="turtle")
@@ -247,18 +225,16 @@ class RDFBuilder:
         return len(self.graph)
 
 
-# ──────────────────────────────────────────────────────────
-# Module 5 — KG Builder
-# ──────────────────────────────────────────────────────────
+# Graph builder
 class KGBuilder:
 
     def __init__(self):
         self.entity_index  = EntityIndex()
         self.rdf_builder   = RDFBuilder()
-        self.nx_graph      = nx.MultiDiGraph()  # cho phép nhiều cạnh giữa cùng 2 node
-        self._triple_stats = Counter()           # relation → count
+        self.nx_graph      = nx.MultiDiGraph()  # allows several edges between two nodes
+        self._triple_stats = Counter()
 
-    # ── Pass 1: Xây entity index từ module3 ─────────────────
+    # --- Pass 1: entity index ---
     def _build_entity_index(self, module3_jsonl: str):
         LOGGER.info("Pass 1: Building entity index from %s", module3_jsonl)
         n_articles = 0
@@ -272,7 +248,7 @@ class KGBuilder:
                     for ent in record.get("ner_entities", []):
                         self.entity_index.update(ent)
                     for con in record.get("concept_mentions", []):
-                        # Concept cũng là entity trong KG
+                        # Concepts are entities too
                         con_as_ent = {
                             **con,
                             "surface":    con.get("concept", ""),
@@ -284,7 +260,7 @@ class KGBuilder:
                 except Exception as e:
                     LOGGER.debug("Skip line in entity index build: %s", e)
 
-        # Thêm label rdfs:label vào RDF
+        # rdfs:label
         for uri in self.entity_index.all_uris:
             info = self.entity_index.get_info(uri)
             surfaces = info.get("surface_forms", [])
@@ -294,7 +270,7 @@ class KGBuilder:
         LOGGER.info("Pass 1 done: %d entities from %d articles",
                     self.entity_index.n_entities, n_articles)
 
-    # ── Pass 2: Đọc triple, nạp vào RDF + NetworkX + TSV ───
+    # --- Pass 2: triples -> RDF + NetworkX + TSV ---
     def _build_graph_from_triples(
         self, triples_jsonl: str, tsv_writer
     ) -> int:
@@ -315,10 +291,8 @@ class KGBuilder:
                     if not (head_uri and relation and tail_uri):
                         continue
 
-                    # RDF
                     self.rdf_builder.add_triple(head_uri, relation, tail_uri)
 
-                    # NetworkX
                     self.nx_graph.add_edge(
                         head_uri, tail_uri,
                         relation=relation,
@@ -332,7 +306,7 @@ class KGBuilder:
                     if not self.nx_graph.nodes[tail_uri].get("label"):
                         self.nx_graph.nodes[tail_uri]["label"]     = t.get("tail_surface", "")
 
-                    # TSV cho KGE (bỏ metadata triple)
+                    # TSV for graph embedding (without metadata triples)
                     if relation not in SKIP_RELATIONS_FOR_KGE:
                         tsv_writer.write(f"{head_uri}\t{relation}\t{tail_uri}\n")
 
@@ -345,7 +319,7 @@ class KGBuilder:
         LOGGER.info("Pass 2 done: %d triples loaded", n_triples)
         return n_triples
 
-    # ── Lưu tất cả output ────────────────────────────────────
+    # --- Save the outputs ---
     def _save_all(
         self,
         output_dir: str,
@@ -354,10 +328,8 @@ class KGBuilder:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
 
-        # 1. RDF Turtle
         self.rdf_builder.save(str(out / "kg_global.ttl"))
 
-        # 2. NetworkX
         nx_path = out / "kg_networkx.pkl"
         with open(nx_path, "wb") as f:
             pickle.dump(self.nx_graph, f)
@@ -366,10 +338,9 @@ class KGBuilder:
                     self.nx_graph.number_of_edges(),
                     nx_path)
 
-        # 3. Entity index
         self.entity_index.save(str(out / "entity_index.pkl"))
 
-        # 4. Thống kê
+        # Statistics
         wikidata_count = sum(
             1 for uri in self.entity_index.all_uris
             if self.entity_index.get_info(uri).get("uri_source") == "wikidata"
@@ -424,7 +395,7 @@ class KGBuilder:
             print(f"    {rel:<25}: {cnt:,}")
         print("=" * 55)
 
-    # ── Entry point ──────────────────────────────────────────
+    # --- Entry point ---
     def build(
         self,
         module3_jsonl:  str,
@@ -434,25 +405,19 @@ class KGBuilder:
         tsv_path = Path(output_dir) / "pykeen_triples.tsv"
         tsv_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Pass 1
         self._build_entity_index(module3_jsonl)
 
-        # Pass 2 + stream TSV
         with open(tsv_path, "w", encoding="utf-8") as tsv_writer:
-            tsv_writer.write("head\trelation\ttail\n")   # header
+            tsv_writer.write("head\trelation\ttail\n")
             n_triples = self._build_graph_from_triples(
                 module4_triples_jsonl, tsv_writer
             )
 
         LOGGER.info("PyKEEN TSV saved → %s", tsv_path)
 
-        # Lưu tất cả
         self._save_all(output_dir, n_triples)
 
 
-# ──────────────────────────────────────────────────────────
-# MAIN
-# ──────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import os
     DATA = os.environ.get("OKG_DATA_DIR", "./data")

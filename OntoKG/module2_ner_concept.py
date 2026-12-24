@@ -13,9 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 
-# =========================================================
-# optional torch / transformers
-# =========================================================
+# Optional: torch / transformers
 try:
     import torch
 except Exception:
@@ -28,9 +26,6 @@ except Exception:
     AutoModel = None
     AutoTokenizer = None
 
-# =========================================================
-# underthesea
-# =========================================================
 try:
     from underthesea import ner as uts_ner
 except Exception:
@@ -46,18 +41,12 @@ try:
 except Exception:
     uts_word_tokenize = None
 
-# =========================================================
-# PhoNLP
-# =========================================================
 try:
     import phonlp
 except Exception:
     phonlp = None
 
 
-# =========================================================
-# Logging
-# =========================================================
 LOGGER = logging.getLogger("module2_ner_concept")
 if not LOGGER.handlers:
     LOGGER.setLevel(logging.INFO)
@@ -68,17 +57,12 @@ if not LOGGER.handlers:
     LOGGER.addHandler(stream_handler)
 
 
-# =========================================================
-# Regex
-# =========================================================
 WHITESPACE_RE = re.compile(r"\s+")
 CONTROL_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 PUNCT_EDGE_RE = re.compile(r"^[\W_]+|[\W_]+$")
 
-# =========================================================
-# Ontology label map
-# =========================================================
+# Label -> ontology class
 NER_LABEL_MAP = {
     "PER": "Person",
     "ORG": "Organization",
@@ -90,7 +74,7 @@ NER_LABEL_MAP = {
 
 VALID_NER_LABELS = {"PER", "ORG", "LOC", "TIME", "EVENT", "MISC"}
 
-# Chuẩn hóa label của các model NER khác nhau về bộ nhãn chung
+# Map the labels of the different NER models to one label set
 PHOBERT_LABEL_NORM = {
     "PERSON": "PER",
     "PEOPLE": "PER",
@@ -108,9 +92,7 @@ PHOBERT_LABEL_NORM = {
     "WORK_OF_ART": "MISC",
 }
 
-# =========================================================
-# Required fields from module 1 output
-# =========================================================
+# Fields required from module 1
 REQUIRED_INPUT_FIELDS = [
     "article_id",
     "title",
@@ -125,9 +107,7 @@ REQUIRED_INPUT_FIELDS = [
     "full_text_pos",
 ]
 
-# =========================================================
 # Stopwords
-# =========================================================
 STOPWORDS_CONCEPT = {
     "của", "và", "hoặc", "nhưng", "thì", "là", "các", "những", "một", "như",
     "ở", "tại", "với", "theo", "trong", "ngoài", "đến", "từ", "cho", "để",
@@ -135,9 +115,7 @@ STOPWORDS_CONCEPT = {
 }
 
 
-# =========================================================
-# Utils
-# =========================================================
+# Utilities
 def normalize_text(value: Any) -> str:
     if value is None:
         return ""
@@ -179,12 +157,7 @@ def dedupe_preserve(items: Sequence[str]) -> List[str]:
 
 
 def parse_list_like(value: Any) -> List[str]:
-    """
-    Parse list-like content from JSONL fields.
-    Expected use here:
-      - cleaned_keywords from module 1
-      - topic_list from module 1
-    """
+    """Parse list-like JSONL fields (cleaned_keywords and topic_list from module 1)."""
     if value is None:
         return []
 
@@ -233,9 +206,7 @@ def split_sentences(text: str) -> List[str]:
 
 
 def segment_text_for_phobert(text: str) -> str:
-    """
-    PhoBERT/NER backend cần văn bản đã word-segment với dấu underscore.
-    """
+    """Word-segment with underscores, the input format of PhoBERT."""
     text = normalize_text(text)
     if not text:
         return ""
@@ -271,9 +242,7 @@ def jaccard_similarity(text_a: str, text_b: str) -> float:
     return len(a & b) / len(a | b)
 
 
-# =========================================================
-# Dataclasses
-# =========================================================
+# Data classes
 @dataclass
 class NERMention:
     surface: str
@@ -304,9 +273,7 @@ class ConceptMention:
         return asdict(self)
 
 
-# =========================================================
 # PhoNLP wrapper
-# =========================================================
 class PhoNLPWrapper:
     def __init__(self, save_dir: str = "phonlp_model"):
         self.model = None
@@ -330,9 +297,7 @@ class PhoNLPWrapper:
             return None
 
 
-# =========================================================
 # Main extractor
-# =========================================================
 class Module2NerConceptExtractor:
     def __init__(
         self,
@@ -345,9 +310,9 @@ class Module2NerConceptExtractor:
         concept_embedding_model_name: Optional[str] = "vinai/phobert-base-v2",
         concept_link_threshold: float = 0.85,
         concept_review_threshold: float = 0.65,
-        concept_min_score: float = 0.50,   # tăng từ 0.35 → 0.50
+        concept_min_score: float = 0.50,
         max_concept_tokens: int = 6,
-        max_concepts: int = 20,            # thêm tham số mới
+        max_concepts: int = 20,
     ):
         self.ontology_concepts = ontology_concepts or []
 
@@ -357,11 +322,9 @@ class Module2NerConceptExtractor:
         self.max_concept_tokens = max_concept_tokens
         self.max_concepts = max_concepts
 
-        # underthesea NER
         self.use_underthesea_ner = use_underthesea_ner and uts_ner is not None
 
-        # Thiết bị cho các model transformer. Mặc định chạy GPU nếu có
-        # (trước đây pipeline/embed model chạy CPU -> RẤT chậm).
+        # Transformer models run on the GPU when one is available
         import os as _os
         _dev = str(_os.environ.get("OKG_DEVICE", "cuda"))
         if torch is not None and torch.cuda.is_available() and "cuda" in _dev:
@@ -373,7 +336,7 @@ class Module2NerConceptExtractor:
             self._hf_device = -1
             self._hf_dtype = None
 
-        # PhoBERT / HF NER
+        # PhoBERT / Hugging Face NER
         self.use_phobert_ner = bool(use_phobert_ner and pipeline is not None and phobert_model_name)
         self.phobert_ner = None
         if self.use_phobert_ner:
@@ -399,7 +362,6 @@ class Module2NerConceptExtractor:
             phobert_model_name,
         )
 
-        # PhoNLP
         self.use_phonlp = use_phonlp
         self.phonlp = PhoNLPWrapper(save_dir=phonlp_save_dir) if use_phonlp else None
 
@@ -424,7 +386,7 @@ class Module2NerConceptExtractor:
                 self.embed_model = AutoModel.from_pretrained(concept_embedding_model_name)
                 self.embed_model.eval()
                 if getattr(self, "_torch_device", None) is not None:
-                    self.embed_model.to(self._torch_device)   # GPU nếu có
+                    self.embed_model.to(self._torch_device)
                 LOGGER.info("Loaded concept embedding model: %s (device=%s)",
                             concept_embedding_model_name, getattr(self, "_torch_device", "cpu"))
             except Exception as e:
@@ -432,9 +394,7 @@ class Module2NerConceptExtractor:
                 self.embed_model = None
                 LOGGER.warning("Failed loading concept embedding model %s: %s", concept_embedding_model_name, e)
 
-    # =====================================================
     # Embedding helpers
-    # =====================================================
     def _embed_text(self, text: str):
         if self.embed_model is None or self.embed_tokenizer is None or torch is None:
             return None
@@ -485,9 +445,7 @@ class Module2NerConceptExtractor:
         except Exception:
             return 0.0
 
-    # =====================================================
     # Validation
-    # =====================================================
     def validate_record(self, record: Dict[str, Any]) -> List[str]:
         missing = []
         for field in REQUIRED_INPUT_FIELDS:
@@ -495,9 +453,7 @@ class Module2NerConceptExtractor:
                 missing.append(field)
         return missing
 
-    # =====================================================
-    # underthesea NER
-    # =====================================================
+    # NER with underthesea
     def _extract_underthesea_ner(self, sentence: str, sentence_index: int) -> List[NERMention]:
         out = []
         if not self.use_underthesea_ner:
@@ -512,7 +468,7 @@ class Module2NerConceptExtractor:
             return out
 
         current_tokens = []
-        current_label  = None   # lưu label đã normalize, ví dụ "LOC"
+        current_label  = None  # normalised label, e.g. "LOC"
 
         def flush():
             nonlocal current_tokens, current_label
@@ -540,19 +496,19 @@ class Module2NerConceptExtractor:
                 continue
 
             word    = normalize_text(item[0])
-            raw_tag = normalize_text(item[3])   # "B-LOC", "I-LOC", "O" — giữ nguyên B-/I-
+            raw_tag = normalize_text(item[3])  # "B-LOC", "I-LOC" or "O"
 
             if not word:
                 continue
 
             if raw_tag.startswith("B-"):
                 flush()
-                bio_label     = raw_tag[2:]                         # "LOC"
-                current_label = normalize_ner_label(bio_label)     # qua PHOBERT_LABEL_NORM
+                bio_label     = raw_tag[2:]
+                current_label = normalize_ner_label(bio_label)
                 if current_label in VALID_NER_LABELS:
                     current_tokens = [word]
                 else:
-                    current_label = None   # nhãn không hợp lệ, bỏ qua
+                    current_label = None  # invalid label
 
             elif raw_tag.startswith("I-"):
                 bio_label  = raw_tag[2:]
@@ -560,17 +516,15 @@ class Module2NerConceptExtractor:
                 if current_label is not None and current_label == ner_label:
                     current_tokens.append(word)
                 else:
-                    flush()   # label không khớp → kết thúc entity hiện tại
+                    flush()
 
             else:
-                flush()   # "O" hoặc tag khác
+                flush()
 
         flush()
         return out
 
-    # =====================================================
-    # PhoBERT NER
-    # =====================================================
+    # NER with PhoBERT / ELECTRA
     def _extract_phobert_ner(
         self,
         sentence: str,
@@ -581,11 +535,11 @@ class Module2NerConceptExtractor:
         if self.phobert_ner is None:
             return out
 
-        # Chỉ segment nếu model thực sự cần (PhoBERT); ELECTRA dùng plain text
+        # Only PhoBERT needs word-segmented input; ELECTRA takes plain text
         if self._ner_needs_segmentation:
             input_text = segmented_sentence or segment_text_for_phobert(sentence)
         else:
-            input_text = sentence   # plain text cho NlpHUST ELECTRA và các model khác
+            input_text = sentence
 
         try:
             preds = self.phobert_ner(input_text)
@@ -600,7 +554,7 @@ class Module2NerConceptExtractor:
             if not isinstance(p, dict):
                 continue
 
-            # Sửa A2: replace underscore TRƯỚC, normalize (gộp spaces) SAU
+            # Replace underscores before collapsing spaces
             raw_word = p.get("word", "")
             surface  = normalize_text(raw_word.replace("_", " "))
             label    = normalize_ner_label(p.get("entity_group", ""))
@@ -621,21 +575,15 @@ class Module2NerConceptExtractor:
             ))
         return out
     
-    # Thêm method vào class:
     @staticmethod
     def _model_needs_segmentation(model_name: Optional[str]) -> bool:
-        """
-        Chỉ PhoBERT-based models (VinAI) mới cần word-segmented input (có underscore).
-        ELECTRA, BERT, XLM-R và các model khác dùng plain text.
-        """
+        """True for PhoBERT-based models, which need underscores; other models take plain text."""
         if not model_name:
             return False
         name = model_name.lower()
         return "phobert" in name or ("vinai" in name)
 
-    # =====================================================
-    # PhoNLP NER
-    # =====================================================
+    # NER with PhoNLP
     def _extract_phonlp_ner(self, sentence: str, sentence_index: int) -> List[NERMention]:
         out = []
         if self.phonlp is None or self.phonlp.model is None:
@@ -682,7 +630,7 @@ class Module2NerConceptExtractor:
 
                 for word, raw_tag in zip(tokens_sent, ner_sent):
                     word    = normalize_text(word)
-                    raw_tag = normalize_text(raw_tag)   # "B-PER", "I-PER", "O"
+                    raw_tag = normalize_text(raw_tag)
 
                     if not word:
                         continue
@@ -714,9 +662,7 @@ class Module2NerConceptExtractor:
 
         return out
 
-    # =====================================================
-    # Ensemble merge
-    # =====================================================
+    # Merge the results of the NER backends
     def _merge_ner_mentions(self, mentions: List[NERMention]) -> List[Dict[str, Any]]:
         grouped = defaultdict(list)
         for m in mentions:
@@ -764,45 +710,35 @@ class Module2NerConceptExtractor:
         ]
         return final_mentions
 
-    # Thêm method vào class:
     @staticmethod
     def _is_false_positive(entity: Dict[str, Any]) -> bool:
-        """
-        Lọc false positive rõ ràng từ underthesea.
-        Không filter quá mạnh — chỉ loại các trường hợp chắc chắn sai.
-        """
+        """Drop obvious false positives of underthesea; only clear-cut cases are removed."""
         surface = entity.get("surface", "")
         label   = entity.get("label", "")
         sources = entity.get("sources", [])
 
-        # Chỉ lọc nếu từ DUY NHẤT underthesea (chưa được xác nhận bởi nguồn khác)
+        # Only filter entities that no other backend confirmed
         if sources != ["underthesea"]:
             return False
 
-        # Các pattern hay bị nhận sai là LOC
+        # Patterns often mistaken for locations
         if label == "LOC":
             surface_lower = surface.lower()
-            # "lớp X" (lớp học) không phải Location
+            # A school grade ("lớp X") is not a location
             if re.match(r"^lớp\s+\d+", surface_lower):
                 return True
-            # Số đơn thuần
+            # Plain numbers
             if re.match(r"^\d+$", surface.strip()):
                 return True
-            # Quá ngắn (1 ký tự)
             if len(surface.strip()) <= 1:
                 return True
 
         return False
 
-    # =====================================================
     # Concept extraction
-    # =====================================================
     def _extract_candidate_phrases(self, record: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """
-        IMPORTANT:
-        - Only uses cleaned_keywords from module 1
-        - Uses full_text_pos from module 1
-        - Does NOT use keywords_list / keywords / removed_keywords
+        """Extract concepts from cleaned_keywords, full_text_pos and the title.
+        keywords, keywords_list and removed_keywords are not used.
         """
         title = normalize_text(record.get("title", ""))
         cleaned_keywords = parse_list_like(record.get("cleaned_keywords", []))
@@ -817,7 +753,7 @@ class Module2NerConceptExtractor:
 
         candidates: List[Dict[str, Any]] = []
 
-        # 1) cleaned_keywords ONLY
+        # 1) cleaned_keywords
         for kw in cleaned_keywords:
             norm_kw = normalize_key(kw)
             if not norm_kw:
@@ -832,7 +768,7 @@ class Module2NerConceptExtractor:
                 }
             )
 
-        # 2) POS noun phrases from full_text_pos
+        # 2) Noun phrases from full_text_pos
         if isinstance(full_pos, list) and full_pos:
             current: List[Tuple[str, str]] = []
 
@@ -878,7 +814,7 @@ class Module2NerConceptExtractor:
 
             flush_np()
 
-        # 3) title n-grams
+        # 3) Title n-grams
         title_tokens = [x for x in title.split() if x]
         for n in range(2, min(5, len(title_tokens)) + 1):
             for i in range(0, len(title_tokens) - n + 1):
@@ -893,7 +829,7 @@ class Module2NerConceptExtractor:
                         }
                     )
 
-        # dedupe
+        # Remove duplicates
         out = []
         seen = set()
         for c in candidates:
@@ -934,10 +870,7 @@ class Module2NerConceptExtractor:
         return round(max(0.0, min(score, 1.0)), 4)
 
     def _link_concept(self, phrase: str) -> Dict[str, Any]:
-        """
-        Ưu tiên cosine similarity trên embedding nếu encoder được load.
-        Fallback về Jaccard nếu không có embedding model.
-        """
+        """Cosine similarity of the embeddings, or Jaccard overlap without an embedding model."""
         phrase_emb = self._embed_text(phrase)
         if phrase_emb is not None:
             best_label = None
@@ -979,7 +912,7 @@ class Module2NerConceptExtractor:
                 "action": action,
             }
 
-        # Fallback lexical overlap
+        # Fallback: lexical overlap
         phrase_norm = normalize_key(phrase)
         best_label = None
         best_sim = 0.0
@@ -1031,12 +964,10 @@ class Module2NerConceptExtractor:
             ).to_dict())
 
         out = sorted(out, key=lambda x: x["score"], reverse=True)
-        out = out[:self.max_concepts]   # ← THÊM GIỚI HẠN
+        out = out[:self.max_concepts]
         return out
 
-    # =====================================================
-    # Process single record
-    # =====================================================
+    # Process one record
     def process_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
         title = normalize_text(record.get("title", ""))
         summary = normalize_text(record.get("summary", ""))
@@ -1051,9 +982,6 @@ class Module2NerConceptExtractor:
         if not isinstance(sentences, list) or not sentences:
             sentences = split_sentences(full_text)
 
-        # =====================================================
-        # NER extraction from 3 backends
-        # =====================================================
         mentions: List[NERMention] = []
 
         for i, sent in enumerate(sentences):
@@ -1064,9 +992,6 @@ class Module2NerConceptExtractor:
 
         ner_entities = self._merge_ner_mentions(mentions)
 
-        # =====================================================
-        # Concept extraction
-        # =====================================================
         enriched_record = dict(record)
         enriched_record["ner_entities"] = ner_entities
         concept_mentions = self._extract_concepts(enriched_record)
@@ -1094,9 +1019,7 @@ class Module2NerConceptExtractor:
             },
         }
 
-    # =====================================================
-    # Batch process
-    # =====================================================
+    # Batch processing
     def load_and_process_jsonl(
         self,
         input_jsonl: Union[str, Path],
@@ -1166,9 +1089,7 @@ class Module2NerConceptExtractor:
         return pd.DataFrame(outputs)
 
 
-# =========================================================
-# Load ontology concepts
-# =========================================================
+# Load the ontology concepts
 def load_ontology_concepts(path: Union[str, Path]) -> List[Dict[str, Any]]:
     p = Path(path)
     if not p.exists():
@@ -1190,9 +1111,6 @@ def load_ontology_concepts(path: Union[str, Path]) -> List[Dict[str, Any]]:
     return out
 
 
-# =========================================================
-# MAIN
-# =========================================================
 if __name__ == "__main__":
     import os
     DATA = os.environ.get("OKG_DATA_DIR", "./data")
@@ -1205,10 +1123,8 @@ if __name__ == "__main__":
     if ontology_concepts_path:
         ontology_concepts = load_ontology_concepts(ontology_concepts_path)
 
-    # Chọn một trong hai:
-    # phobert_model_name = "NlpHUST/ner-vietnamese-electra-base"
+    # Alternatives: "vilm/phobert-base-v2-ner"
     phobert_model_name = "NlpHUST/ner-vietnamese-electra-base"
-    # phobert_model_name = "vilm/phobert-base-v2-ner"
 
     extractor = Module2NerConceptExtractor(
         ontology_concepts=ontology_concepts,
@@ -1220,9 +1136,9 @@ if __name__ == "__main__":
         concept_embedding_model_name="vinai/phobert-base-v2",
         concept_link_threshold=0.85,
         concept_review_threshold=0.65,
-        concept_min_score=0.50,    # tăng từ 0.35
+        concept_min_score=0.50,
         max_concept_tokens=6,
-        max_concepts=20,           # thêm mới
+        max_concepts=20,
     )
 
     df_out = extractor.load_and_process_jsonl(

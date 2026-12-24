@@ -1,19 +1,14 @@
-# pipeline_config.py
-"""
-==========================================================================
- CẤU HÌNH TRUNG TÂM cho toàn bộ pipeline TransMTL + OntoKG.
-==========================================================================
-Triết lý: CHỈ cần sửa file NÀY (đường dẫn dữ liệu, bật/tắt OntoKG)
-và conf.py (hyperparameter của model) là chạy được TOÀN BỘ pipeline bằng
-ĐÚNG MỘT LỆNH:
+"""Central configuration of the TransMTL + OntoKG pipeline.
 
-    python main.py                 # chạy hết: split -> ontokg -> train -> test
-    python main.py --stage train   # chỉ chạy 1 giai đoạn
-    python main.py --skip-existing # bỏ qua bước đã có output (resume)
+Edit this file (data paths, OntoKG on/off) and conf.py (model hyper-parameters),
+then run everything with one command:
 
-Mọi giá trị ở đây đều có thể override bằng biến môi trường cùng tên,
-ví dụ:  RAW_DATA_CSV=/path/khac.csv python main.py
-==========================================================================
+    python main.py                 # split -> ontokg -> train -> test
+    python main.py --stage train   # one stage only
+    python main.py --skip-existing # skip steps whose output already exists
+
+Most paths can also be set with an environment variable of the same name, e.g.
+    RAW_DATA_CSV=/other/file.csv python main.py
 """
 import os
 
@@ -24,51 +19,46 @@ def _env(key, default):
     return os.environ.get(key, default)
 
 
-# ───────────────────────── 1. DỮ LIỆU GỐC (SỬA Ở ĐÂY) ─────────────────────
-# Mọi đường dẫn đều tương đối so với thư mục gốc repo — hãy chạy lệnh từ đó.
-# CSV gốc: cần các cột title, summary, content, publish_time, topic, cleaned_keywords
+# --- 1. Input data ---
+# Paths are relative to the repository root; run every command from there.
+# Columns needed: title, summary, content, publish_time, topic, cleaned_keywords
 RAW_DATA_CSV = _env(
     "RAW_DATA_CSV",
     "./data/tintuc_gen_final.csv",
 )
-# FastText .bin tiếng Việt (cc.vi.300.bin) — cách tải: xem README.md, mục 2.2
+# Vietnamese fastText vectors (cc.vi.300.bin); see "fastText vectors" in README.md
 PRETRAINED_VEC = _env(
     "PRETRAINED_VEC",
     "./word_embedding_pretrain/cc.vi.300.bin",
 )
 
-# ───────────────────────── 2. THƯ MỤC LÀM VIỆC ────────────────────────────
-SPLIT_DIR = _env("SPLIT_DIR", "./data_split")   # train/val/test/trainval.csv
-DATA_DIR  = _env("OKG_DATA_DIR", "./data")      # toàn bộ artifact của OntoKG
+# --- 2. Working folders ---
+SPLIT_DIR = _env("SPLIT_DIR", "./data_split")  # train/val/test/trainval.csv
+DATA_DIR  = _env("OKG_DATA_DIR", "./data")  # all OntoKG artifacts
 SAVE_DIR  = _env("SAVE_DIR", "./Results_Score")
 SAVE_PATH = _env("SAVE_PATH", os.path.join(SAVE_DIR, "BestModel.pt"))
 
-# Tỷ lệ chia dữ liệu (đồng bộ với get_loaders: val=0.2, test=0.2, seed=42)
+# Split ratios
 VAL_RATIO  = 0.2
 TEST_RATIO = 0.2
 SEED       = 42
 
-# ───────────────────────── 3. ONTOKG ──────────────────────────────────────
-# ════════════════ BẬT / TẮT ONTOKG — SỬA NGAY TẠI ĐÂY ════════════════
-#   False = baseline TransMTL thuần (không cần dựng đồ thị)
-#   True  = TransMTL + OntoKG       (cần dựng đồ thị trước: --stage ontokg)
-# Đây là công tắc thường: chỉ cần đổi True/False. Không phụ thuộc biến môi trường.
+# --- 3. OntoKG ---
+# True  = TransMTL + OntoKG (build the graph first: --stage ontokg)
+# False = TransMTL baseline, no graph needed
 USE_ONTOKG = True
 
-# Kịch bản đánh giá OntoKG khi test (chỉ áp dụng khi USE_ONTOKG=True):
-#   "offline" = trích entity từ văn bản test -> link vào KG train+val (CHỈ ĐỌC),
-#               KG KHÔNG được cập nhật. (Kịch bản 1)
-#   "online"  = như offline + thêm entity/quan hệ MỚI từ văn bản test để bổ trợ
-#               TransMTL (KG cập nhật động). (Kịch bản 2)
-#   "static"  = truy vấn KG theo article_id (chỉ hợp lệ khi bài test nằm trong KG,
-#               vd đánh giá transductive trên train/val).
+# How the graph is used at test time (only when USE_ONTOKG = True):
+#   "offline": link the entities of the test article to the train+val graph (read-only)
+#   "online" : offline + add the new entities and relations of the test article
+#   "static" : look up by article_id (only for articles that are already in the graph)
 TEST_MODE      = _env("TEST_MODE", "offline")
 
-# Thiết bị cho các module nặng (module3 linking, module7 KGE)
+# Device for the heavy modules (3: linking, 7: embeddings)
 OKG_DEVICE = _env("OKG_DEVICE", _cfg.DEVICE)
 
 
-# ───────────────────────── 4. ĐƯỜNG DẪN PHÁI SINH (không cần sửa) ──────────
+# --- 4. Derived paths (no need to edit) ---
 def _p(*parts):
     return os.path.join(*parts)
 
@@ -78,19 +68,14 @@ VAL_CSV      = _p(SPLIT_DIR, "val.csv")
 TEST_CSV     = _p(SPLIT_DIR, "test.csv")
 TRAINVAL_CSV = _p(SPLIT_DIR, "trainval.csv")
 
-# CSV dùng cho train / val / test — CHIA MỘT LẦN DUY NHẤT (split_dataset.py).
-#   - TRAIN/VAL: train.csv & val.csv (TransMTL train trên train, early-stopping trên val).
-#   - TEST: test.csv (held-out THẬT, đánh giá trên TOÀN BỘ, KHÔNG re-split).
-#   - TOKENIZER_CSV: corpus CỐ ĐỊNH để dựng BPE/vocab (trainval) -> vocab nhất quán
-#     giữa train/val/test, tránh lệch vocab gây hỏng checkpoint.
-#   OntoKG xây trên trainval (=train+val); test.csv có article_id riêng, KHÔNG nằm
-#   trong KG -> đánh giá inductive sạch (không rò rỉ phía tri thức).
+# The data are split once (split_dataset.py). The BPE vocabulary and OntoKG are built on
+# trainval.csv only; test.csv is held out, so no test article is in the graph.
 TRAIN_DATA_CSV = TRAIN_CSV
 VAL_DATA_CSV   = VAL_CSV
 TEST_DATA_CSV  = TEST_CSV
 TOKENIZER_CSV  = TRAINVAL_CSV
 
-# OntoKG artifacts (chuỗi module 1 -> 7)
+# Outputs of OntoKG modules 1-7
 M1_OUT          = _p(DATA_DIR, "preprocessed_articles.jsonl")
 M2_OUT          = _p(DATA_DIR, "module2_ner_concept.jsonl")
 M3_OUT          = _p(DATA_DIR, "module3_entity_linked.jsonl")
@@ -103,7 +88,7 @@ PYKEEN_TSV      = _p(KG_DIR, "pykeen_triples.tsv")
 ENTITY_EMB      = _p(KGE_DIR, "entity_embeddings.pt")
 ENTITY_IDX_JSON = _p(KGE_DIR, "entity_to_idx.json")
 
-# Thứ tự chạy các module OntoKG (đường dẫn tương đối so với repo root)
+# Execution order of the OntoKG modules
 ONTOKG_MODULES = [
     "OntoKG/module1_preprocess.py",
     "OntoKG/module2_ner_concept.py",
@@ -113,7 +98,7 @@ ONTOKG_MODULES = [
     "OntoKG/module6_ontology_learning.py",
     "OntoKG/module7_kge_training.py",
 ]
-# Output đại diện để --skip-existing biết module đã chạy xong hay chưa.
+# Output file that tells --skip-existing whether a module has finished
 ONTOKG_MODULE_OUTPUTS = {
     "OntoKG/module1_preprocess.py":         M1_OUT,
     "OntoKG/module2_ner_concept.py":        M2_OUT,
@@ -126,15 +111,14 @@ ONTOKG_MODULE_OUTPUTS = {
 
 
 def ensure_dirs():
-    """Tạo sẵn mọi thư mục output cần thiết."""
+    """Create the output folders."""
     for d in (SPLIT_DIR, DATA_DIR, KG_DIR, KGE_DIR, ONTOLOGY_DIR,
               os.path.dirname(SAVE_PATH) or "."):
         os.makedirs(d, exist_ok=True)
 
 
 def ontokg_env():
-    """Biến môi trường truyền cho các module subprocess (1-7) để chúng đọc
-    cùng một cấu hình đường dẫn thay vì path hardcode."""
+    """Environment variables that pass the paths above to the OntoKG modules."""
     env = os.environ.copy()
     env["OKG_DATA_DIR"]   = DATA_DIR
     env["OKG_INPUT_CSV"]  = TRAINVAL_CSV

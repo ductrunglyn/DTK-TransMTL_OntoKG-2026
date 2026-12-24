@@ -1,6 +1,6 @@
-# Các phiên bản dưới đây đã được kiểm thử cùng nhau (Python 3.10, CUDA 12.8).
+# These versions were tested together (Python 3.10, CUDA 12.8).
 
-# ── Lõi TransMTL (baseline, không cần OntoKG) ──
+# TransMTL (enough for the baseline without OntoKG)
 torch==2.8.0
 numpy==1.26.4
 pandas==2.3.2
@@ -10,7 +10,7 @@ pytorch-crf==0.7.2
 rouge-score==0.1.2
 underthesea==8.2.0
 
-# ── Phần OntoKG ──
+# OntoKG
 transformers==4.57.6
 torch-geometric==2.7.0
 pykeen==1.11.1
@@ -21,8 +21,8 @@ rdflib==7.6.0
 networkx==3.3
 requests==2.32.5
 
-# ── Phân tích thống kê (OntoKG/anova_robustness.py) ──
+# Statistical analysis (OntoKG/anova_robustness.py)
 scipy==1.15.3
 
-# ── Tuỳ chọn ──
-# phonlp         # NER/phân tích cú pháp tiếng Việt, khá nặng
+# Optional
+# phonlp         # Vietnamese NER and parsing (large)

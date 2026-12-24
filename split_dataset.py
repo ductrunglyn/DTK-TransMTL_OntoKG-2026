@@ -1,17 +1,13 @@
-# split_dataset.py
-"""
-Buoc tien xu ly: chia CSV goc thanh 3 tap train/val/test.
-Dam bao OntoKG xay tren train+val, test hold-out (theo methodology 3.3).
+"""Split the raw CSV into train / validation / test (60/20/20, seed 42).
 
-Dung CUNG seed va ty le voi get_loaders cu (random_split seed=42, val=0.2, test=0.2)
-de ket qua nhat quan.
+OntoKG is built on train + validation; the test set is held out.
 
-Input : tintuc_gen_final.csv
-Output: data_split/train.csv, data_split/val.csv, data_split/test.csv
-        data_split/trainval.csv  (gop train+val, dung de xay OntoKG)
+Input : the raw CSV (RAW_DATA_CSV in pipeline_config.py)
+Output: data_split/train.csv, val.csv, test.csv
+        data_split/trainval.csv  (train + val, used to build OntoKG)
 
-Cach dung:
-    python split_dataset.py
+Usage:
+    python main.py --stage split
 """
 import os
 import argparse
@@ -29,18 +25,13 @@ def split_dataset(
     os.makedirs(out_dir, exist_ok=True)
     df = pd.read_csv(csv_path)
     n = len(df)
-    print(f"Tong so bai: {n}")
+    print(f"Number of articles: {n}")
 
-    # GAN article_id TOAN CUC ON DINH *truoc khi* chia, dua tren chi so hang goc.
-    # Nho vay CUNG mot bai bao giu CUNG article_id trong train/val/test/trainval
-    # va trong OntoKG. Day la dieu kien de:
-    #   - OntoKG xay tren trainval (=train+val) co id khop voi luc train tren
-    #     train.csv/val.csv,
-    #   - test.csv co id RIENG, KHONG nam trong KG (danh gia inductive sach).
+    # Assign article_id before splitting, from the row index, so that an article has the
+    # same id in every file and in OntoKG, and test ids never appear in the graph.
     if "article_id" not in df.columns:
         df.insert(0, "article_id", [f"art_{i:06d}" for i in range(n)])
 
-    # Shuffle voi cung seed (tuong duong torch random_split manual_seed)
     rng = np.random.RandomState(seed)
     perm = rng.permutation(n)
 
@@ -57,15 +48,15 @@ def split_dataset(
     df_test  = df.iloc[test_idx].reset_index(drop=True)
     df_trainval = pd.concat([df_train, df_val], ignore_index=True)
 
-    # Ghi ra dia — article_id da co san (on dinh toan cuc), KHONG gan lai theo file.
     for name, d in [("train", df_train), ("val", df_val),
                     ("test", df_test), ("trainval", df_trainval)]:
         path = os.path.join(out_dir, f"{name}.csv")
-        d.to_csv(path, index=False)
-        print(f"  {name:9s}: {len(d):6d} bai -> {path}")
+        d.to_csv(path + ".tmp", index=False)
+        os.replace(path + ".tmp", path)  # an interrupted run never leaves a partial CSV
+        print(f"  {name:9s}: {len(d):6d} articles -> {path}")
 
-    print("\nLuu y: OntoKG (Module 1-7) xay tren trainval.csv (=train+val).")
-    print("       test.csv giu article_id rieng, KHONG nam trong KG -> danh gia inductive.")
+    print("\nNote: OntoKG (modules 1-7) is built on trainval.csv (= train + val).")
+    print("       test.csv has its own article ids and is NOT in the graph (inductive evaluation).")
 
 
 if __name__ == "__main__":

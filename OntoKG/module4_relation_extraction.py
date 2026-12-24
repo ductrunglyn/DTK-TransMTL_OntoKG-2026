@@ -1,23 +1,19 @@
-# module4_relation_extraction.py
-"""
-Module 4: Relation Extraction
-Input : ./data/module3_entity_linked.jsonl  (output của Module 3)
-Output: ./data/module4_triples.jsonl        (tất cả triple đã trích xuất)
-        ./data/module4_enriched.jsonl       (record gốc + trường 'triples')
+"""Module 4: Relation Extraction
+Input : ./data/module3_entity_linked.jsonl  (output of module 3)
+Output: ./data/module4_triples.jsonl        (all extracted triples)
+        ./data/module4_enriched.jsonl       (input record + 'triples')
 
-Hai loại triple được tạo ra:
-  A. Metadata triple (tự động, không cần NLP):
-       (article_uri, rdf:type, Article)
-       (article_uri, belongsTo, topic_uri)
-       (entity_uri, rdf:type, OntologyClass)
-       (article_uri, hasEntity, entity_uri)
+Two kinds of triples:
+  A. Metadata triples:
+       (article, rdf:type, Article)
+       (article, belongsTo, topic)
+       (entity, rdf:type, OntologyClass)
+       (article, hasEntity, entity)
 
-  B. Relation triple (từ NLP pattern matching):
-       (head_uri, relation, tail_uri)
-     Được trích xuất bằng cách:
-       1. Tìm các entity xuất hiện trong cùng một câu
-       2. Kiểm tra text giữa chúng có khớp pattern không
-       3. Validate loại head/tail theo ontology rule
+  B. Relation triples (head, relation, tail), found by pattern matching:
+       1. take the entities that occur in the same sentence
+       2. check whether the text between them matches a pattern
+       3. check the head/tail types against the ontology
 """
 from __future__ import annotations
 
@@ -30,9 +26,6 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-# ──────────────────────────────────────────────────────────
-# Logging
-# ──────────────────────────────────────────────────────────
 LOGGER = logging.getLogger("module4_relation_extraction")
 if not LOGGER.handlers:
     LOGGER.setLevel(logging.INFO)
@@ -40,18 +33,14 @@ if not LOGGER.handlers:
     h.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
     LOGGER.addHandler(h)
 
-# ──────────────────────────────────────────────────────────
-# Namespace
-# ──────────────────────────────────────────────────────────
+# Namespaces
 ONTO_URI    = "http://transmtl.vn/onto"
 ARTICLE_URI = "http://transmtl.vn/article"
 TOPIC_URI   = "http://transmtl.vn/onto/topic"
 
 RDF_TYPE    = "rdf:type"
 
-# ──────────────────────────────────────────────────────────
-# Ánh xạ NER label → ontology class URI
-# ──────────────────────────────────────────────────────────
+# NER label -> ontology class URI
 LABEL_TO_CLASS_URI: Dict[str, str] = {
     "PER":   f"{ONTO_URI}/Person",
     "ORG":   f"{ONTO_URI}/Organization",
@@ -61,10 +50,7 @@ LABEL_TO_CLASS_URI: Dict[str, str] = {
     "MISC":  f"{ONTO_URI}/Concept",
 }
 
-# ──────────────────────────────────────────────────────────
-# Ràng buộc quan hệ: {relation: [(head_labels), (tail_labels)]}
-# None = bất kỳ label nào đều hợp lệ
-# ──────────────────────────────────────────────────────────
+# Type constraints: {relation: [(head_labels), (tail_labels)]}; None accepts any label
 RELATION_CONSTRAINTS: Dict[str, Tuple[Optional[Set[str]], Optional[Set[str]]]] = {
     "occursAt":       ({"EVENT", "ORG"},          {"LOC"}),
     "occursOn":       ({"EVENT"},                  {"TIME"}),
@@ -78,14 +64,10 @@ RELATION_CONSTRAINTS: Dict[str, Tuple[Optional[Set[str]], Optional[Set[str]]]] =
     "manages":        ({"PER"},                    {"ORG"}),
 }
 
-# ──────────────────────────────────────────────────────────
-# Pattern quy tắc tiếng Việt
-# Mỗi rule: {keywords, relation, head_types, tail_types, head_before_tail}
-#   head_before_tail=True  → head xuất hiện trước keyword, tail sau
-#   head_before_tail=False → tail xuất hiện trước keyword, head sau
-# ──────────────────────────────────────────────────────────
+# Vietnamese patterns. In each rule, head_before_tail=True means that the head precedes the
+# keyword and the tail follows it; False means the opposite.
 RELATION_RULES: List[Dict[str, Any]] = [
-    # ── occursAt ──────────────────────────────────────────
+    # occursAt
     {
         "keywords": [
             r"diễn ra (?:tại|ở|ở tại)",
@@ -99,7 +81,7 @@ RELATION_RULES: List[Dict[str, Any]] = [
         "tail_types": {"LOC"},
         "head_before_tail": True,
     },
-    # ── occursOn ──────────────────────────────────────────
+    # occursOn
     {
         "keywords": [
             r"diễn ra (?:vào|ngày|lúc)",
@@ -112,7 +94,7 @@ RELATION_RULES: List[Dict[str, Any]] = [
         "tail_types": {"TIME"},
         "head_before_tail": True,
     },
-    # ── organizedBy ───────────────────────────────────────
+    # organizedBy
     {
         "keywords": [
             r"do .{2,30} tổ chức",
@@ -124,7 +106,7 @@ RELATION_RULES: List[Dict[str, Any]] = [
         "tail_types": {"ORG"},
         "head_before_tail": True,
     },
-    # ── participatesIn ────────────────────────────────────
+    # participatesIn
     {
         "keywords": [
             r"tham gia",
@@ -137,7 +119,7 @@ RELATION_RULES: List[Dict[str, Any]] = [
         "tail_types": {"EVENT"},
         "head_before_tail": True,
     },
-    # ── locatedIn ─────────────────────────────────────────
+    # locatedIn
     {
         "keywords": [
             r"thuộc (?:tỉnh|thành phố|huyện|quận|thị xã)",
@@ -149,7 +131,7 @@ RELATION_RULES: List[Dict[str, Any]] = [
         "tail_types": {"LOC"},
         "head_before_tail": True,
     },
-    # ── manages ───────────────────────────────────────────
+    # manages
     {
         "keywords": [
             r"(?:chủ tịch|giám đốc|tổng giám đốc|trưởng|phó|bộ trưởng|thủ tướng) .{0,20}của",
@@ -161,7 +143,7 @@ RELATION_RULES: List[Dict[str, Any]] = [
         "tail_types": {"ORG"},
         "head_before_tail": True,
     },
-    # ── hasPart ───────────────────────────────────────────
+    # hasPart
     {
         "keywords": [
             r"bao gồm",
@@ -174,7 +156,7 @@ RELATION_RULES: List[Dict[str, Any]] = [
         "tail_types": None,
         "head_before_tail": True,
     },
-    # ── causedBy ──────────────────────────────────────────
+    # causedBy
     {
         "keywords": [
             r"do .{2,30} gây ra",
@@ -186,7 +168,7 @@ RELATION_RULES: List[Dict[str, Any]] = [
         "tail_types": {"EVENT", "ORG", "PER"},
         "head_before_tail": True,
     },
-    # ── relatedTo (chung) ─────────────────────────────────
+    # relatedTo
     {
         "keywords": [
             r"liên quan (?:đến|tới)",
@@ -199,15 +181,11 @@ RELATION_RULES: List[Dict[str, Any]] = [
     },
 ]
 
-# Compile patterns một lần
 for rule in RELATION_RULES:
     rule["_compiled"] = [re.compile(kw, re.IGNORECASE | re.UNICODE)
                          for kw in rule["keywords"]]
 
 
-# ──────────────────────────────────────────────────────────
-# Dataclass Triple
-# ──────────────────────────────────────────────────────────
 @dataclass
 class Triple:
     head_uri:     str
@@ -224,9 +202,7 @@ class Triple:
         return asdict(self)
 
 
-# ──────────────────────────────────────────────────────────
-# Tiện ích
-# ──────────────────────────────────────────────────────────
+# Utilities
 WHITESPACE_RE = re.compile(r"\s+")
 CONTROL_RE    = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 
@@ -247,7 +223,7 @@ def validate_triple(
     relation: str,
     tail_label: str,
 ) -> bool:
-    """Kiểm tra (head_label, relation, tail_label) có hợp lệ theo ontology không."""
+    """Check (head_label, relation, tail_label) against the ontology constraints."""
     constraint = RELATION_CONSTRAINTS.get(relation)
     if constraint is None:
         return False
@@ -263,10 +239,7 @@ def entity_positions_in_sentence(
     sentence: str,
     entities: List[Dict[str, Any]],
 ) -> List[Tuple[int, int, Dict[str, Any]]]:
-    """
-    Tìm vị trí (start, end) của từng entity trong câu.
-    Trả về list (start, end, entity_dict) sắp xếp theo start.
-    """
+    """Find the entities in a sentence; returns (start, end, entity) tuples sorted by start."""
     sentence_lower = sentence.lower()
     positions = []
     for ent in entities:
@@ -280,15 +253,13 @@ def entity_positions_in_sentence(
     return positions
 
 
-# ──────────────────────────────────────────────────────────
-# Module 4 — Main Extractor
-# ──────────────────────────────────────────────────────────
+# Main extractor
 class Module4RelationExtractor:
 
     def __init__(self, min_confidence: float = 0.70):
         self.min_confidence = min_confidence
 
-    # ── A. Metadata triples ────────────────────────────────
+    # --- A. Metadata triples ---
     def _make_metadata_triples(
         self,
         record: Dict[str, Any],
@@ -322,7 +293,6 @@ class Module4RelationExtractor:
                 article_id=article_id,
             ))
 
-        # Cho mỗi entity trong bài
         all_entities = list(record.get("ner_entities", []))
         for ent in all_entities:
             uri = ent.get("uri")
@@ -356,7 +326,7 @@ class Module4RelationExtractor:
                 article_id=article_id,
             ))
 
-            # (entity, belongsTo, topic) — nếu entity có topic hint từ label_name
+            # (entity, belongsTo, topic), if label_name gives a topic hint
             for topic_uri in record.get("topic_uris", []):
                 triples.append(Triple(
                     head_uri=uri,
@@ -371,7 +341,7 @@ class Module4RelationExtractor:
 
         return triples
 
-    # ── B. Relation triples từ NLP patterns ────────────────
+    # --- B. Relation triples ---
     def _extract_relation_triples(
         self,
         record: Dict[str, Any],
@@ -379,7 +349,6 @@ class Module4RelationExtractor:
     ) -> List[Triple]:
         triples: List[Triple] = []
         entities = record.get("ner_entities", [])
-        # Chỉ lấy entity có URI
         entities = [e for e in entities if e.get("uri")]
 
         sentences = record.get("full_text_sentences", [])
@@ -389,20 +358,19 @@ class Module4RelationExtractor:
             if not sentence:
                 continue
 
-            # Tìm entity có mặt trong câu này
             positions = entity_positions_in_sentence(sentence, entities)
             if len(positions) < 2:
-                continue   # cần ít nhất 2 entity để tạo quan hệ
+                continue  # a relation needs two entities
 
-            # Duyệt qua các cặp entity liền kề / trong cùng câu
+            # Pairs of entities in the same sentence
             for i in range(len(positions)):
                 for j in range(i + 1, min(i + 4, len(positions))):
                     s1, e1, ent1 = positions[i]
                     s2, e2, ent2 = positions[j]
 
-                    # Text nằm giữa hai entity (bridge text)
+                    # Text between the two entities
                     bridge = sentence[e1:s2].strip() if s2 > e1 else ""
-                    # Text toàn câu cũng dùng để match pattern rộng hơn
+                    # The whole sentence is used for the broader patterns
                     context = sentence
 
                     for rule in RELATION_RULES:
@@ -414,7 +382,7 @@ class Module4RelationExtractor:
                         if not matched:
                             continue
 
-                        # Xác định head/tail theo hướng của rule
+                        # Assign head and tail according to the direction of the rule
                         if rule["head_before_tail"]:
                             head, tail = ent1, ent2
                         else:
@@ -427,7 +395,7 @@ class Module4RelationExtractor:
                         if not validate_triple(head_label, relation, tail_label):
                             continue
 
-                        # Tránh self-loop
+                        # No self-loops
                         if head["uri"] == tail["uri"]:
                             continue
 
@@ -448,7 +416,7 @@ class Module4RelationExtractor:
                             sentence_idx=sent_idx,
                         ))
 
-        # Dedup (giữ triple duy nhất theo (head, relation, tail))
+        # Remove duplicate triples
         seen: Set[Tuple[str, str, str]] = set()
         unique: List[Triple] = []
         for t in triples:
@@ -458,7 +426,7 @@ class Module4RelationExtractor:
                 unique.append(t)
         return unique
 
-    # ── Xử lý một record ────────────────────────────────────
+    # --- Process one record ---
     def process_record(self, record: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Triple]]:
         article_id  = record.get("article_id", "")
         article_uri = record.get("article_uri", f"http://transmtl.vn/article/{article_id}")
@@ -475,7 +443,7 @@ class Module4RelationExtractor:
 
         return enriched, all_triples
 
-    # ── Xử lý batch ─────────────────────────────────────────
+    # --- Process a file ---
     def extract_all(
         self,
         input_jsonl: str,
@@ -527,9 +495,6 @@ class Module4RelationExtractor:
         LOGGER.info("Enriched → %s", output_enriched_jsonl)
 
 
-# ──────────────────────────────────────────────────────────
-# MAIN
-# ──────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import os
     DATA = os.environ.get("OKG_DATA_DIR", "./data")

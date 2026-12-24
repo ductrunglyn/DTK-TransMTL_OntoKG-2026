@@ -1,36 +1,25 @@
-# benchmark_kg_update_policy.py
-"""
-BẢNG 9 — Mô phỏng CHÍNH SÁCH CẬP NHẬT OntoKG trên dòng dữ liệu (streaming).
+"""Simulation of graph update policies on a stream of articles with domain drift.
 
-Câu hỏi: khi dữ liệu mới đến liên tục và trôi miền (domain drift), khi nào cần
-cập nhật KG và cập nhật thế nào? So sánh 3 chính sách trên CÙNG một dòng bài:
+Three policies on the same stream:
+  P0: no update. Only the base graph is used; unknown entities are never linked.
+  P1: online delta. New entities are added to an in-memory layer, so later articles can link
+      to them.
+  P2: delta + consolidation. As P1, but when the coverage of a stage falls below COV_TH or
+      the rate of new URIs exceeds NEW_TH, the delta layer is merged into the base graph and
+      edges between delta entities are added.
 
-  P0 — Không cập nhật (KG offline đóng băng):
-        chỉ dùng KG nền cố định; thực thể lạ không bao giờ được liên kết.
-  P1 — Delta trực tuyến:
-        thực thể mới của mỗi bài được thêm vào lớp delta in-memory; bài sau
-        gặp lại thực thể đó sẽ liên kết được (KG lớn dần theo dòng).
-  P2 — Delta + hợp nhất theo ngưỡng:
-        như P1, nhưng khi một GIAI ĐOẠN có coverage < COV_TH hoặc tỉ lệ URI
-        mới > NEW_TH thì kích hoạt "consolidation" — chính thức hoá lớp delta
-        vào KG nền và thêm các cạnh giữa thực thể delta (làm giàu subgraph).
+The drift is controlled: test articles are sorted by novelty (share of their entities that
+the base graph does not know) and divided into N_STAGE stages.
 
-Để tạo TRÔI MIỀN có kiểm soát trên tập test (vốn cùng miền train), dòng bài
-được SẮP theo độ mới lạ tăng dần (tỉ lệ thực thể không-liên-kết-được của bài,
-đo bằng KG nền ban đầu) rồi chia thành N_STAGE giai đoạn.
+Reported for each stage and policy:
+  - Coverage    : % of articles with at least one linked entity
+  - Known-ratio : share of the entities of an article that are linked
+  - Richness    : mean number of nodes and edges per subgraph
+  - Number of consolidations (P2 only)
 
-Chỉ số theo giai đoạn × chính sách:
-  - Coverage (% bài có ≥1 thực thể liên kết được vào KG hiện hành)
-  - Known-ratio (tỉ lệ thực thể/bài liên kết được)
-  - Richness (số nút, số cạnh trung bình mỗi subgraph)
-  - Số lần consolidation (chỉ P2)
+These numbers describe the knowledge layer, not the quality of the summaries or keyphrases.
 
-LƯU Ý (nội hoá tri thức): mô hình ph8b_v2 đã nội hoá tri thức nên chất lượng
-downstream KHÔNG phụ thuộc KG lúc suy luận (Bảng 4). Bảng 9 vì thế đo sức khoẻ
-của TẦNG TRI THỨC (coverage/độ giàu) — chỉ số quyết định KHI NÀO cần tái huấn
-luyện/rebuild, chứ không đo lại metric downstream.
-
-Chạy (GPU cho NER/linking; lần đầu chậm, sau nhanh nhờ cache trích xuất):
+Usage (GPU for NER and linking; the extraction is cached after the first run):
   python OntoKG/benchmark_kg_update_policy.py --n 3000 --stages 5
 """
 import argparse
@@ -50,27 +39,24 @@ EXTRACT_PKL = BASE_DIR / "data" / "kg" / "policy_extract_cache.pkl"
 OUT_TXT    = BASE_DIR / "Results_Score" / "kg_update_policy.txt"
 OUT_CSV    = BASE_DIR / "Results_Score" / "kg_update_policy.csv"
 
-COV_TH = 0.95     # ngưỡng coverage kích hoạt consolidation
-NEW_TH = 0.15     # ngưỡng tỉ lệ URI mới/bài kích hoạt consolidation
+COV_TH = 0.95  # coverage below this value triggers a consolidation
+NEW_TH = 0.15  # so does a rate of new URIs per article above this value
 
 
-# ────────────────────────────────────────────────────────────────
-#  Pha 1: TRÍCH XUẤT (chạy augmenter online 1 lần, cache lại)
-# ────────────────────────────────────────────────────────────────
+# Phase 1: extraction (run once, cached)
 def extract_stream(n, device):
-    """Chạy NER+linking+RE online, lưu mỗi bài: danh sách URI + cờ known + #cạnh.
-    Cache để các lần chạy chính sách sau không phải chạy lại NER."""
+    """Run NER, linking and relation extraction; store the URIs, known flags and edge counts."""
     from OntoKG.module10_online_inference import OnlineKGAugmenter
     aug = OnlineKGAugmenter(
         data_dir=str(P.DATA_DIR), entity_emb_path=str(P.ENTITY_EMB),
         entity_idx_path=str(P.ENTITY_IDX_JSON), device=device, use_cache=False,
     )
-    base_known = set(aug.kg_uri_to_idx)          # KG nền ban đầu (Module 7)
-    print(f"[extract] KG nền: {len(base_known):,} URI đã biết")
+    base_known = set(aug.kg_uri_to_idx)  # base graph (module 7)
+    print(f"[extract] base graph: {len(base_known):,} known URIs")
 
     with open(TEST_CSV, "r", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))[:n]
-    print(f"[extract] {len(rows)} bài từ {TEST_CSV.name}")
+    print(f"[extract] {len(rows)} articles from {TEST_CSV.name}")
 
     records = []
     t0 = time.time()
@@ -85,7 +71,7 @@ def extract_stream(n, device):
             uris, n_edges = [], 0
         else:
             uris, n_edges = list(sg["uris"]), int(sg["edge_type"].shape[0])
-        # cờ known theo KG NỀN ban đầu (bất biến qua các chính sách)
+        # Known to the base graph (the same for all policies)
         known_flags = [(u in base_known) for u in uris]
         records.append({"uris": uris, "known0": known_flags, "n_edges": n_edges})
         if (i + 1) % 200 == 0:
@@ -100,19 +86,17 @@ def extract_stream(n, device):
     return data
 
 
-# ────────────────────────────────────────────────────────────────
-#  Pha 2: MÔ PHỎNG CHÍNH SÁCH trên dữ liệu đã trích
-# ────────────────────────────────────────────────────────────────
+# Phase 2: simulate the policies
 def novelty(rec):
-    """Tỉ lệ thực thể KHÔNG liên kết được theo KG nền (độ mới lạ của bài)."""
+    """Novelty of an article: share of its entities unknown to the base graph."""
     if not rec["uris"]:
         return 1.0
     return 1.0 - sum(rec["known0"]) / len(rec["uris"])
 
 
 def run_policy(records, policy, n_stages):
-    """policy ∈ {P0,P1,P2}. Trả về list chỉ số theo từng giai đoạn."""
-    delta = set()                 # thực thể mới đã tích luỹ (P1/P2)
+    """policy: P0, P1 or P2. Returns the metrics of each stage."""
+    delta = set()  # new entities collected so far (P1/P2)
     stage_sz = max(1, len(records) // n_stages)
     stages, consolidations = [], 0
 
@@ -126,7 +110,7 @@ def run_policy(records, policy, n_stages):
             uris = rec["uris"]
             if policy == "P0":
                 known = [k for k in rec["known0"]]
-            else:  # P1/P2: known nếu ở KG nền HOẶC đã thấy trong delta
+            else:  # P1/P2: known if in the base graph or in the delta
                 known = [k or (u in delta) for u, k in zip(uris, rec["known0"])]
             n_known = sum(known)
             cov += 1 if n_known > 0 else 0
@@ -134,14 +118,14 @@ def run_policy(records, policy, n_stages):
                 kr_sum += n_known / len(uris); kr_cnt += 1
             node_sum += len(uris)
             edge_sum += rec["n_edges"] + (
-                # P2 sau consolidation: thêm cạnh giữa các thực thể delta cùng bài
+                # P2 after a consolidation: edges between the delta entities of an article
                 max(0, sum(1 for u in uris if u in delta) - 1)
                 if policy == "P2" else 0
             )
             new_in_doc = [u for u, k in zip(uris, rec["known0"]) if not k]
             new_sum += len(new_in_doc)
             if policy in ("P1", "P2"):
-                delta.update(new_in_doc)      # delta lớn dần theo dòng
+                delta.update(new_in_doc)
 
         m = len(chunk)
         coverage = cov / m
@@ -153,7 +137,7 @@ def run_policy(records, policy, n_stages):
             "nodes": node_sum / m, "edges": edge_sum / m,
             "new_rate": new_rate, "consolidated": False,
         }
-        # P2: kích hoạt hợp nhất khi tầng "xuống cấp"
+        # P2: consolidate when the stage degrades
         if policy == "P2" and (coverage < COV_TH or new_rate > NEW_TH):
             consolidations += 1
             rec_stage["consolidated"] = True
@@ -163,15 +147,15 @@ def run_policy(records, policy, n_stages):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--n", type=int, default=3000, help="số bài trong dòng")
+    ap.add_argument("--n", type=int, default=3000, help="number of articles")
     ap.add_argument("--stages", type=int, default=5)
     ap.add_argument("--device", default=getattr(cfg, "DEVICE", "cuda"))
     ap.add_argument("--reuse-extract", action="store_true",
-                    help="dùng lại cache trích xuất (bỏ qua NER)")
+                    help="reuse the cached extraction (skip NER)")
     args = ap.parse_args()
 
     if args.reuse_extract and EXTRACT_PKL.exists():
-        print(f"[load] cache trích xuất: {EXTRACT_PKL}")
+        print(f"[load] cached extraction: {EXTRACT_PKL}")
         with open(EXTRACT_PKL, "rb") as f:
             data = pickle.load(f)
         records = data["records"][:args.n]
@@ -181,20 +165,20 @@ def main():
         data = extract_stream(args.n, device)
         records = data["records"]
 
-    # Sắp theo độ mới lạ tăng dần → mô phỏng trôi miền
+    # Sort by novelty to simulate the drift
     records = sorted(records, key=novelty)
-    print(f"[sim] {len(records)} bài, sắp theo độ mới lạ, {args.stages} giai đoạn")
+    print(f"[sim] {len(records)} articles sorted by novelty, {args.stages} stages")
 
     results = {p: run_policy(records, p, args.stages) for p in ("P0", "P1", "P2")}
 
     W = 92
     lines = ["=" * W,
-             "BẢNG 9 — MÔ PHỎNG CHÍNH SÁCH CẬP NHẬT OntoKG trên dòng dữ liệu trôi miền",
-             f"{len(records)} bài | {args.stages} giai đoạn (mới lạ tăng dần) | "
-             f"ngưỡng consolidation: coverage<{COV_TH} hoặc new-rate>{NEW_TH}",
+             "SIMULATION OF OntoKG UPDATE POLICIES on a stream with domain drift",
+             f"{len(records)} articles | {args.stages} stages (increasing novelty) | "
+             f"consolidation if coverage<{COV_TH} or new-rate>{NEW_TH}",
              "=" * W,
-             f"{'Chính sách':6s} {'Giai đoạn':9s} {'Coverage':>9s} {'Known-ratio':>12s} "
-             f"{'Nút/bài':>8s} {'Cạnh/bài':>9s} {'URI-mới':>8s} {'Hợp nhất':>9s}",
+             f"{'Policy':6s} {'Stage':9s} {'Coverage':>9s} {'Known-ratio':>12s} "
+             f"{'Nodes':>8s} {'Edges':>9s} {'New URI':>8s} {'Merged':>9s}",
              "-" * W]
     for p in ("P0", "P1", "P2"):
         stages, ncons = results[p]
@@ -204,13 +188,13 @@ def main():
                 f"{st['known_ratio']:>12.3f} {st['nodes']:>8.2f} {st['edges']:>9.2f} "
                 f"{st['new_rate']:>8.3f} {'✓' if st['consolidated'] else '·':>9s}")
         lines.append("-" * W)
-    # tổng kết
+    # Summary
     for p in ("P0", "P1", "P2"):
         stages, ncons = results[p]
         cov_last = stages[-1]["coverage"]; cov_first = stages[0]["coverage"]
-        lines.append(f"{p}: coverage giai đoạn cuối = {cov_last:.3f} "
-                     f"(đầu {cov_first:.3f}, Δ {cov_last-cov_first:+.3f}); "
-                     f"số lần hợp nhất = {ncons}")
+        lines.append(f"{p}: coverage of the last stage = {cov_last:.3f} "
+                     f"(first {cov_first:.3f}, Δ {cov_last-cov_first:+.3f}); "
+                     f"consolidations = {ncons}")
     lines.append("=" * W)
     report = "\n".join(lines)
     print("\n" + report)

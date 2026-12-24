@@ -19,7 +19,7 @@ Results_Score/
 data/
 data_split/
 
-# Chỉ đưa mã nguồn lên Git: không dữ liệu, tài liệu, kết quả, script .sh
+# Only source code is tracked: no data, documents, results or shell scripts
 vocab_subword/
 word_embedding_pretrain/
 phonlp_model/

@@ -1,17 +1,14 @@
-# module3_entity_linking.py
-"""
-Module 3: Entity Linking
-Input : ./data/module2_ner_concept.jsonl  (output của Module 2)
-Output: ./data/module3_entity_linked.jsonl  (entities đã có URI)
-        ./data/entity_registry.pkl          (registry URI → entity info)
-        ./data/wikidata_cache.json          (cache kết quả Wikidata)
+"""Module 3: Entity Linking
+Input : ./data/module2_ner_concept.jsonl    (output of module 2)
+Output: ./data/module3_entity_linked.jsonl  (entities with a URI)
+        ./data/entity_registry.pkl          (registry: URI -> entity information)
+        ./data/wikidata_cache.json          (cached Wikidata results)
 
-Quy trình mỗi entity:
-  1. Tra bảng Wikidata cache (không gọi API nếu đã biết)
-  2. Gọi Wikidata wbsearchentities API (chỉ cho LOC / ORG / PER)
-  3. Khớp với entity đã có trong registry bằng norm_surface
-  4. Khớp bằng PhoBERT cosine similarity (ngưỡng 0.92)
-  5. Tạo URI nội bộ mới nếu không tìm được
+Each entity goes through these steps until one succeeds:
+  1. Match its normalised surface form in the registry
+  2. Look it up on Wikidata (LOC / ORG / PER only, cached)
+  3. Match it to a registered entity by PhoBERT cosine similarity
+  4. Create a new internal URI
 """
 from __future__ import annotations
 
@@ -39,9 +36,6 @@ except Exception:
     AutoModel = None
     AutoTokenizer = None
 
-# ──────────────────────────────────────────────────────────
-# Logging
-# ──────────────────────────────────────────────────────────
 LOGGER = logging.getLogger("module3_entity_linking")
 if not LOGGER.handlers:
     LOGGER.setLevel(logging.INFO)
@@ -49,9 +43,7 @@ if not LOGGER.handlers:
     h.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
     LOGGER.addHandler(h)
 
-# ──────────────────────────────────────────────────────────
-# Hằng số
-# ──────────────────────────────────────────────────────────
+# Constants
 BASE_URI     = "http://transmtl.vn/ent"
 TOPIC_URI    = "http://transmtl.vn/onto/topic"
 ONTO_URI     = "http://transmtl.vn/onto"
@@ -60,39 +52,34 @@ WD_URI       = "http://www.wikidata.org/entity"
 WHITESPACE_RE = re.compile(r"\s+")
 CONTROL_RE    = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 
-# Labels cần thử Wikidata (TIME / MISC / EVENT → bỏ qua)
+# Labels looked up on Wikidata (TIME / MISC / EVENT are skipped)
 WIKIDATA_ENABLED_LABELS = {"LOC", "PER", "ORG"}
 
-# Chỉ so khớp embedding (Tầng 3) cho nhãn proper-noun. KHÔNG so khớp concept
-# (MISC) vì concept rất nhiều, hiếm khi trùng, và là nguyên nhân chính gây
-# bùng nổ số entity + làm chậm O(N^2).
+# Labels matched by embedding (step 3). Concepts (MISC) are left out: they are numerous,
+# rarely identical, and make matching slow.
 EMB_MATCH_LABELS = {"LOC", "PER", "ORG"}
 
-# Hints từ khoá để xác nhận type qua description Wikidata
+# Words in a Wikidata description that confirm the entity type
 WIKIDATA_TYPE_HINTS: Dict[str, List[str]] = {
     "LOC": [
-        # Tiếng Việt
+        # Vietnamese
         "thành phố", "tỉnh", "quốc gia", "địa danh", "huyện", "xã",
         "thị xã", "thị trấn",
-        # Tiếng Anh (Wikidata thường trả về mô tả tiếng Anh)
+        # English
         "city", "province", "country", "district", "municipality",
         "region", "commune", "capital", "town", "village", "island",
         "territory", "prefecture", "state", "county", "ward",
         "city in", "province in", "district in", "capital of",
     ],
     "PER": [
-        # Tiếng Việt
         "người", "nhà", "chính khách", "diễn viên",
-        # Tiếng Anh
         "human", "person", "politician", "actor", "scientist",
         "athlete", "official", "leader", "director", "minister",
         "president", "general", "businessman", "singer", "writer",
         "journalist", "researcher", "professor", "engineer",
     ],
     "ORG": [
-        # Tiếng Việt
         "tổ chức", "công ty", "bộ", "viện", "cơ quan", "tập đoàn",
-        # Tiếng Anh
         "organization", "company", "ministry", "university",
         "institution", "agency", "corporation", "association",
         "committee", "department", "bureau", "school", "hospital",
@@ -100,9 +87,7 @@ WIKIDATA_TYPE_HINTS: Dict[str, List[str]] = {
     ],
 }
 
-# ──────────────────────────────────────────────────────────
-# Tiện ích chuẩn hoá
-# ──────────────────────────────────────────────────────────
+# Normalisation
 def normalize_text(value: Any) -> str:
     if value is None:
         return ""
@@ -115,35 +100,35 @@ def normalize_text(value: Any) -> str:
 
 
 def normalize_key(text: str) -> str:
-    """Lowercase, bỏ dấu câu đầu/cuối, collapse spaces — dùng làm khoá registry."""
+    """Registry key: lower-case, strip surrounding punctuation, collapse spaces."""
     text = normalize_text(text).lower()
     text = re.sub(r"^[\W_]+|[\W_]+$", "", text)
     return WHITESPACE_RE.sub(" ", text).strip()
 
 
 def make_uri(surface: str) -> str:
-    """Tạo URI nội bộ từ surface form (md5 8 ký tự)."""
+    """Create an internal URI from the surface form (first 8 characters of its MD5)."""
     h = hashlib.md5(normalize_key(surface).encode()).hexdigest()[:8]
     return f"{BASE_URI}/{h}"
 
 
 def load_alias_map(path: Optional[str]) -> Dict[str, str]:
-    """(2) Đọc từ điển alias JSON, trả về map normalize_key(alias) -> dạng_chuẩn.
+    """Read the alias dictionary and return normalize_key(alias) -> canonical name.
 
-    Hỗ trợ CẢ HAI kiểu JSON:
-      • {"Hà Nội": ["HN", "TP Hà Nội", "Thủ đô"]}   (canonical -> list alias)
-      • {"HN": "Hà Nội", "TP.HCM": "Thành phố Hồ Chí Minh"}  (alias -> canonical)
+    Two JSON layouts are accepted:
+      {"Hà Nội": ["HN", "TP Hà Nội", "Thủ đô"]}             (canonical -> list of aliases)
+      {"HN": "Hà Nội", "TP.HCM": "Thành phố Hồ Chí Minh"}   (alias -> canonical)
     """
     if not path:
         return {}
     p = Path(path)
     if not p.exists():
-        LOGGER.warning("Không thấy file alias %s — bỏ qua từ điển alias.", path)
+        LOGGER.warning("Alias file %s not found; alias dictionary skipped.", path)
         return {}
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
     except Exception as e:
-        LOGGER.warning("Lỗi đọc file alias %s: %s", path, e)
+        LOGGER.warning("Could not read alias file %s: %s", path, e)
         return {}
 
     amap: Dict[str, str] = {}
@@ -160,7 +145,7 @@ def load_alias_map(path: Optional[str]) -> Dict[str, str]:
 
 
 def segment_for_phobert(text: str) -> str:
-    """Word-segment text với underthesea (PhoBERT cần underscore)."""
+    """Word-segment with underthesea (PhoBERT needs underscores)."""
     text = normalize_text(text)
     if not text:
         return text
@@ -172,42 +157,39 @@ def segment_for_phobert(text: str) -> str:
         return text
 
 
-# ──────────────────────────────────────────────────────────
-# Wikidata Linker (với file cache)
-# ──────────────────────────────────────────────────────────
+# Wikidata linker (with a file cache)
 CONTACT_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+|https?://\S+")
 
 
 class WikidataLinker:
-    """
-    Gọi Wikidata wbsearchentities API với:
-      - File cache để tránh gọi lại
-      - Giãn nhịp theo giới hạn của Wikimedia: 200 yêu cầu/phút nếu khai báo email
-        hoặc trang web trong biến môi trường WIKIDATA_CONTACT, 10 yêu cầu/phút nếu không
+    """Query the Wikidata wbsearchentities API:
+      - results are cached in a file
+      - requests are spaced to respect the Wikimedia limits: 200 per minute if WIKIDATA_CONTACT
+        holds an email address or a web page, 10 per minute otherwise
         (https://www.mediawiki.org/wiki/Wikimedia_APIs/Rate_limits)
-      - Bị chặn hoặc lỗi mạng: chờ rồi gửi lại, KHÔNG lưu kết quả lỗi vào cache
-      - Type validation qua description
+      - blocked or failed requests are sent again after a pause; failures are never cached
+      - the entity type is checked against the description
     """
 
     WIKIDATA_API = "https://www.wikidata.org/w/api.php"
-    REQUEST_INTERVAL = 0.35             # giây giữa hai yêu cầu, khi có khai báo liên hệ
-    REQUEST_INTERVAL_NO_CONTACT = 6.5   # khi không khai báo
-    RETRY_WAITS = (5, 10, 20, 40, 60)   # giây chờ trước mỗi lần gửi lại
-    MAX_FAILURES_IN_A_ROW = 3           # số yêu cầu lỗi liên tiếp thì dừng chương trình
-    # Lỗi tạm thời mà API trả về kèm mã HTTP 200
+    REQUEST_INTERVAL = 0.35  # seconds between requests, with contact details
+    REQUEST_INTERVAL_NO_CONTACT = 6.5  # without contact details
+    RETRY_WAITS = (5, 10, 20, 40, 60)  # seconds to wait before each retry
+    MAX_FAILURES_IN_A_ROW = 3  # stop the program after this many failed requests in a row
+    # Temporary errors that the API returns with HTTP status 200
     TEMPORARY_API_ERRORS = ("ratelimited", "maxlag", "readonly", "internal_api_error")
 
     def __init__(self, cache_path: str = "./data/wikidata_cache.json"):
         self.cache_path = Path(cache_path)
-        self._cache: Dict[str, Optional[str]] = {}   # norm_key → wikidata_id or None
+        self._cache: Dict[str, Optional[str]] = {}  # key -> wikidata_id or None
         self._last_request = 0.0
-        self.failures = 0                # số yêu cầu bỏ dở vì lỗi
+        self.failures = 0  # requests given up because of errors
         self._failures_in_a_row = 0
 
         self.contact = os.environ.get("WIKIDATA_CONTACT", "").strip()
         if self.contact and not (self.contact.isascii() and CONTACT_RE.search(self.contact)):
-            LOGGER.warning("WIKIDATA_CONTACT phải là email hoặc địa chỉ trang web, "
-                           "bỏ qua giá trị: %s", self.contact)
+            LOGGER.warning("WIKIDATA_CONTACT must be an email address or a web page; "
+                           "ignored value: %s", self.contact)
             self.contact = ""
         self.headers = {
             "User-Agent": f"TransMTL-OntoKG/1.0 ({self.contact or 'Vietnamese news research'})"
@@ -232,17 +214,17 @@ class WikidataLinker:
 
     def _rate_limit(self):
         if not self._last_request and not self.contact:
-            LOGGER.warning("Chưa khai báo WIKIDATA_CONTACT nên chỉ gửi được khoảng 9 yêu "
-                           "cầu/phút tới Wikidata, rất chậm. Xem README.md mục 2.4.")
+            LOGGER.warning("WIKIDATA_CONTACT is not set, so only about 9 requests per minute "
+                           "can be sent to Wikidata, which is very slow. See 'Wikidata contact' in README.md.")
         elapsed = time.time() - self._last_request
         if elapsed < self.interval:
             time.sleep(self.interval - elapsed)
         self._last_request = time.time()
 
     def _request(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Gửi một yêu cầu; nếu bị chặn hoặc lỗi mạng thì chờ rồi gửi lại.
+        """Send one request; if it is blocked or the network fails, wait and send it again.
 
-        Trả về None khi vẫn không được: nơi gọi KHÔNG được lưu kết quả này vào cache.
+        Returns None if it still fails: the caller must NOT cache that result.
         """
         reason = ""
         for wait in (*self.RETRY_WAITS, None):
@@ -253,7 +235,7 @@ class WikidataLinker:
                     self.WIKIDATA_API, params=params, timeout=8, headers=self.headers,
                 )
                 if resp.status_code in (400, 414):
-                    return {}   # yêu cầu không hợp lệ (vd tên quá dài): gửi lại vô ích
+                    return {}  # invalid request (e.g. name too long): retrying is useless
                 retry_after = resp.headers.get("Retry-After", "")
                 resp.raise_for_status()
                 data = resp.json()
@@ -269,7 +251,7 @@ class WikidataLinker:
             if wait is not None:
                 if retry_after.isdigit():
                     wait = max(wait, int(retry_after))
-                LOGGER.warning("Wikidata chưa trả lời (%s), gửi lại sau %d giây.", reason, wait)
+                LOGGER.warning("No answer from Wikidata (%s); retrying in %d seconds.", reason, wait)
                 time.sleep(wait)
 
         self.failures += 1
@@ -277,14 +259,14 @@ class WikidataLinker:
         if self._failures_in_a_row >= self.MAX_FAILURES_IN_A_ROW:
             self.save_cache()
             raise SystemExit(
-                f"LỖI: không tra được Wikidata ({reason}). Kết quả đã tra được vẫn giữ trong "
-                f"{self.cache_path}. Hãy kiểm tra mạng và WIKIDATA_CONTACT, rồi chạy tiếp theo "
-                f"README.md mục 7."
+                f"ERROR: Wikidata lookup failed ({reason}). The results obtained so far are kept in "
+                f"{self.cache_path}. Check the network and WIKIDATA_CONTACT, then resume as described "
+                f"in the 'Troubleshooting' section of README.md."
             )
         return None
 
     def _search(self, query: str, lang: str = "vi") -> Optional[List[Dict[str, Any]]]:
-        """Trả về None nếu không tra được (khác với [] là không có kết quả)."""
+        """Return None if the lookup failed (different from [], which means no result)."""
         data = self._request({
             "action": "wbsearchentities",
             "search": query,
@@ -301,9 +283,8 @@ class WikidataLinker:
         return any(h in desc_lower for h in hints)
 
     def lookup(self, surface: str, label: str) -> Optional[str]:
-        """
-        Trả về Wikidata Q-ID (VD: 'Q1748') nếu tìm thấy, None nếu không.
-        Kết quả được cache vào file.
+        """Return the Wikidata Q-ID (e.g. 'Q1748') or None if there is no match.
+        Results are cached in a file.
         """
         if label not in WIKIDATA_ENABLED_LABELS:
             return None
@@ -314,13 +295,13 @@ class WikidataLinker:
 
         results = self._search(surface)
         if results is None:
-            return None         # chưa tra được: không cache, để lần chạy sau tra lại
+            return None  # lookup failed: do not cache, so that the next run tries again
         wikidata_id = None
 
         for item in results:
             desc = item.get("description", "")
             if not desc:
-                # Không có description → chấp nhận LOC (ít false positive hơn)
+                # No description: accept LOC only (fewer false positives)
                 if label == "LOC":
                     wikidata_id = item["id"]
                     break
@@ -332,10 +313,10 @@ class WikidataLinker:
         return wikidata_id
 
     def get_aliases(self, wikidata_id: str, langs=("vi", "en")) -> List[str]:
-        """(1) Lấy label + danh sách 'also known as' của một Q-ID (cache lại).
+        """Return the label and the "also known as" names of a Q-ID (cached).
 
-        Dùng để đăng ký mọi biến thể tên (vd Q1748 -> 'Hà Nội', 'Hanoi', 'Thủ đô
-        Hà Nội'...) về cùng một URI, giúp các mention sau khớp ngay ở Tầng 1.
+        All variants of a name (e.g. Q1748 -> 'Hà Nội', 'Hanoi', ...) can then be registered under
+        one URI, so later mentions match in step 1.
         """
         if not wikidata_id:
             return []
@@ -351,7 +332,7 @@ class WikidataLinker:
             "format": "json",
         })
         if data is None:
-            return []           # chưa tra được: không cache, để lần chạy sau tra lại
+            return []  # lookup failed: do not cache, so that the next run tries again
         surfaces: List[str] = []
         try:
             ent = data.get("entities", {}).get(wikidata_id, {})
@@ -376,15 +357,9 @@ class WikidataLinker:
         return out
 
 
-# ──────────────────────────────────────────────────────────
-# PhoBERT Embedding Encoder
-# ──────────────────────────────────────────────────────────
+# PhoBERT encoder
 class EmbeddingEncoder:
-    """
-    Encode text thành vector 768 chiều bằng PhoBERT.
-    Dùng mean pooling trên token embeddings.
-    Có in-memory cache để tránh encode lại cùng 1 text.
-    """
+    """Encode text into a 768-d vector with PhoBERT (mean pooling, cached in memory)."""
 
     def __init__(
         self,
@@ -398,7 +373,7 @@ class EmbeddingEncoder:
         self._cache: Dict[str, np.ndarray] = {}
 
         if torch is None or AutoTokenizer is None:
-            LOGGER.warning("torch/transformers không có — entity embedding bị tắt.")
+            LOGGER.warning("torch/transformers not found: entity embeddings are disabled.")
             return
         try:
             self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=False)
@@ -409,8 +384,8 @@ class EmbeddingEncoder:
             LOGGER.info("Loaded embedding model: %s on %s", model_name, device)
         except Exception as e:
             LOGGER.warning("Failed to load embedding model: %s", e)
-            LOGGER.warning("Không nạp được %s — entity sẽ KHÔNG có embedding. Mô hình này "
-                           "cần quyền truy cập trên Hugging Face: xem README.md mục 2.3.",
+            LOGGER.warning("Could not load %s: entities will have NO embedding. This model "
+                           "requires access on Hugging Face: see 'PhoBERT access' in README.md.",
                            model_name)
 
     @property
@@ -452,41 +427,34 @@ class EmbeddingEncoder:
         return float(np.dot(a, b) / (na * nb))
 
 
-# ──────────────────────────────────────────────────────────
-# Entity Registry
-# ──────────────────────────────────────────────────────────
+# Entity registry
 class EntityRegistry:
-    """
-    Lưu toàn bộ entity đã biết.
-    Hỗ trợ:
-      - Lookup nhanh theo norm_surface (O(1))
-      - Lookup theo cosine similarity của embedding
-      - Persist ra file pkl
+    """Store all known entities, with lookup by normalised surface form (O(1)) and by cosine
+    similarity of the embeddings. Saved as a .pkl file.
     """
 
     def __init__(self):
-        # norm_key → uri (chỉ lưu URI tốt nhất)
+        # Key -> URI
         self.surface_to_uri: Dict[str, str] = {}
-        # uri → metadata
+        # URI -> metadata
         self.uri_info: Dict[str, Dict[str, Any]] = {}
-        # uri → numpy embedding
+        # URI -> embedding
         self.embeddings: Dict[str, np.ndarray] = {}
 
-        # ── Chỉ mục embedding ĐÃ CHUẨN HOÁ để so khớp vector hoá (nhanh) ──
-        # Dùng buffer cấp phát sẵn (nhân đôi khi đầy) -> thêm O(1) khấu hao,
-        # tìm kiếm O(số entity cùng nhãn) bằng 1 phép nhân ma trận BLAS.
-        self._emb_buf: Optional[np.ndarray] = None   # (cap, D) float32, đã chuẩn hoá
+        # Normalised embeddings in a pre-allocated buffer (doubled when full), so that a search is
+        # one matrix product over the entities with the same label
+        self._emb_buf: Optional[np.ndarray] = None  # (capacity, D) float32, normalised
         self._emb_cap: int = 0
         self._emb_n: int = 0
-        self._emb_uris: List[str] = []               # song song với hàng buffer
-        self._label_idx: Dict[str, List[int]] = {}   # label -> list chỉ số hàng
+        self._emb_uris: List[str] = []  # URI of each buffer row
+        self._label_idx: Dict[str, List[int]] = {}  # label -> buffer rows
 
-    # ── Lookup ──────────────────────────────────────────────
+    # --- Lookup ---
     def get_uri_by_surface(self, norm_key: str) -> Optional[str]:
         return self.surface_to_uri.get(norm_key)
 
     def _emb_add(self, uri: str, label: str, emb: np.ndarray):
-        """Thêm 1 embedding (đã chuẩn hoá) vào chỉ mục để so khớp nhanh."""
+        """Add one normalised embedding to the search index."""
         v = np.asarray(emb, dtype=np.float32)
         n = np.linalg.norm(v)
         if n < 1e-9:
@@ -510,8 +478,9 @@ class EntityRegistry:
     def get_uri_by_embedding(
         self, emb: np.ndarray, threshold: float = 0.92, label: Optional[str] = None
     ) -> Optional[str]:
-        """So khớp cosine VECTOR HOÁ. Nếu có label -> chỉ so trong các entity
-        cùng nhãn (nhanh hơn nhiều). Trả về URI tốt nhất nếu >= threshold."""
+        """Best cosine match among the entities with the same label (all entities if label is None).
+        Returns its URI if the similarity is >= threshold.
+        """
         if self._emb_buf is None or self._emb_n == 0:
             return None
         q = np.asarray(emb, dtype=np.float32)
@@ -524,8 +493,8 @@ class EntityRegistry:
             rows = self._label_idx.get(label)
             if not rows:
                 return None
-            sub = self._emb_buf[rows]                # (k, D), embeddings đã chuẩn hoá
-            sims = sub @ q                           # cosine vì cả hai đã chuẩn hoá
+            sub = self._emb_buf[rows]
+            sims = sub @ q
             j = int(np.argmax(sims))
             return self._emb_uris[rows[j]] if sims[j] >= threshold else None
 
@@ -534,7 +503,7 @@ class EntityRegistry:
         j = int(np.argmax(sims))
         return self._emb_uris[j] if sims[j] >= threshold else None
 
-    # ── Register ─────────────────────────────────────────────
+    # --- Registration ---
     def register(
         self,
         norm_key: str,
@@ -545,7 +514,7 @@ class EntityRegistry:
         wikidata_id: Optional[str] = None,
         emb: Optional[np.ndarray] = None,
     ):
-        """Đăng ký entity mới hoặc cập nhật thống kê entity đã có."""
+        """Register a new entity or update the statistics of a known one."""
         self.surface_to_uri[norm_key] = uri
 
         if uri not in self.uri_info:
@@ -564,15 +533,13 @@ class EntityRegistry:
 
         if emb is not None and uri not in self.embeddings:
             self.embeddings[uri] = emb
-            # Chỉ đưa vào chỉ mục so khớp cho nhãn proper-noun (bỏ qua concept)
-            # để buffer nhỏ gọn và phép nhân ma trận nhanh.
+            # Index proper names only; concepts would make the buffer large and the search slow
             if label in EMB_MATCH_LABELS:
                 self._emb_add(uri, label, emb)
 
-    # ── Persist ─────────────────────────────────────────────
+    # --- Save / load ---
     def save(self, path: str):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        # Chuyển set → list để có thể pickle
         serializable = {}
         for uri, info in self.uri_info.items():
             serializable[uri] = {**info, "surface_forms": list(info["surface_forms"])}
@@ -598,16 +565,9 @@ class EntityRegistry:
         return reg
 
 
-# ──────────────────────────────────────────────────────────
-# Module 3 — Main Linker
-# ──────────────────────────────────────────────────────────
+# Main linker
 class Module3EntityLinker:
-    """
-    Xử lý từng article từ Module 2:
-      - Gán URI cho mỗi entity trong ner_entities
-      - Gán URI cho mỗi concept trong concept_mentions
-      - Thêm URI cho article và topic
-    """
+    """Assign URIs to the entities, concepts, topics and the article of each module 2 record."""
 
     def __init__(
         self,
@@ -617,8 +577,8 @@ class Module3EntityLinker:
         similarity_threshold: float = 0.92,
         use_wikidata: bool = True,
         use_embedding_matching: bool = True,
-        alias_dict_path: Optional[str] = None,        # (2) từ điển alias thủ công
-        ingest_wikidata_aliases: bool = True,         # (1) nạp alias từ Wikidata
+        alias_dict_path: Optional[str] = None,  # manual alias dictionary
+        ingest_wikidata_aliases: bool = True,  # register Wikidata aliases
     ):
         self.registry = EntityRegistry()
         self.wikidata = WikidataLinker(cache_path=wikidata_cache_path) if use_wikidata else None
@@ -627,19 +587,19 @@ class Module3EntityLinker:
         self.use_wikidata = use_wikidata
         self.use_embedding = use_embedding_matching and self.encoder.available
 
-        # (2) Mặc định nạp aliases.json đặt cạnh module nếu không truyền đường dẫn.
+        # Use aliases.json next to this module if no path is given
         if alias_dict_path is None:
             _default = Path(__file__).with_name("aliases.json")
             alias_dict_path = str(_default) if _default.exists() else None
         self.alias_map = load_alias_map(alias_dict_path)
         if self.alias_map:
-            LOGGER.info("Đã nạp %d alias thủ công từ %s", len(self.alias_map), alias_dict_path)
+            LOGGER.info("Loaded %d manual aliases from %s", len(self.alias_map), alias_dict_path)
 
-        # (1) Nạp alias Wikidata: chỉ ingest 1 lần / mỗi Q-ID.
+        # Q-IDs whose aliases are already registered
         self.ingest_wd_aliases = ingest_wikidata_aliases
         self._aliases_ingested: set = set()
 
-    # ── (1) Đăng ký alias Wikidata về cùng URI ──────────────
+    # --- Wikidata aliases ---
     def _ingest_wikidata_aliases(self, uri: str, wikidata_id: str, label: str):
         if not (self.ingest_wd_aliases and self.use_wikidata and self.wikidata):
             return
@@ -648,23 +608,20 @@ class Module3EntityLinker:
         self._aliases_ingested.add(uri)
         for alias in self.wikidata.get_aliases(wikidata_id):
             k = normalize_key(alias)
-            # Chỉ thêm nếu khoá chưa trỏ tới URI nào (tránh đè liên kết đã có).
+            # Do not overwrite a key that already points to a URI
             if k and k not in self.registry.surface_to_uri:
                 self.registry.register(k, uri, alias, label, "wikidata_alias",
                                        wikidata_id, None)
 
-    # ── Link một entity ─────────────────────────────────────
+    # --- Link one entity ---
     def _link_one(
         self,
         surface: str,
         label: str,
         needs_review_labels: set = frozenset({"PER", "ORG"}),
     ) -> Dict[str, Any]:
-        """
-        Trả về dict: {uri, uri_source, wikidata_id, needs_review, embedding}
-        """
-        # (2) Chuẩn hoá alias thủ công TRƯỚC khi linking:
-        #     "HN"/"TP Hà Nội"/"Thủ đô" -> "Hà Nội" rồi mới đi qua 4 tầng.
+        """Returns {uri, uri_source, wikidata_id, needs_review, embedding}."""
+        # Replace a known alias by its canonical name first ("HN" -> "Hà Nội")
         if self.alias_map:
             canonical = self.alias_map.get(normalize_key(surface))
             if canonical:
@@ -673,7 +630,7 @@ class Module3EntityLinker:
         norm_key = normalize_key(surface)
         emb = self.encoder.encode(surface) if self.use_embedding else None
 
-        # ── Tầng 1: surface match trong registry ────────────
+        # Step 1: surface form in the registry
         uri = self.registry.get_uri_by_surface(norm_key)
         if uri:
             info = self.registry.uri_info[uri]
@@ -687,7 +644,7 @@ class Module3EntityLinker:
                 "embedding": emb.tolist() if emb is not None else None,
             }
 
-        # ── Tầng 2: Wikidata lookup ──────────────────────────
+        # Step 2: Wikidata
         wikidata_id = None
         if self.use_wikidata and self.wikidata and label in WIKIDATA_ENABLED_LABELS:
             wikidata_id = self.wikidata.lookup(surface, label)
@@ -695,7 +652,6 @@ class Module3EntityLinker:
         if wikidata_id:
             uri = f"{WD_URI}/{wikidata_id}"
             self.registry.register(norm_key, uri, surface, label, "wikidata", wikidata_id, emb)
-            # (1) Đăng ký mọi alias Wikidata về cùng URI này (chỉ 1 lần / Q-ID).
             self._ingest_wikidata_aliases(uri, wikidata_id, label)
             return {
                 "uri": uri,
@@ -705,7 +661,7 @@ class Module3EntityLinker:
                 "embedding": emb.tolist() if emb is not None else None,
             }
 
-        # ── Tầng 3: Embedding similarity (chỉ cho proper-noun, cùng nhãn) ──
+        # Step 3: embedding similarity (proper names with the same label)
         if emb is not None and self.use_embedding and label in EMB_MATCH_LABELS:
             matched_uri = self.registry.get_uri_by_embedding(
                 emb, self.sim_threshold, label=label
@@ -722,7 +678,7 @@ class Module3EntityLinker:
                     "embedding": emb.tolist() if emb is not None else None,
                 }
 
-        # ── Tầng 4: Tạo URI nội bộ mới ──────────────────────
+        # Step 4: new internal URI
         uri = make_uri(surface)
         needs_review = label in needs_review_labels
         self.registry.register(norm_key, uri, surface, label, "new", None, emb)
@@ -734,24 +690,24 @@ class Module3EntityLinker:
             "embedding": emb.tolist() if emb is not None else None,
         }
 
-    # ── Xử lý một record ────────────────────────────────────
+    # --- Process one record ---
     def process_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
         article_id = record.get("article_id", "")
         topic_list = record.get("topic_list", [])
 
-        # Linked NER entities
+        # Named entities
         linked_entities: List[Dict[str, Any]] = []
         for ent in record.get("ner_entities", []):
             link = self._link_one(ent["surface"], ent["label"])
             linked_entities.append({**ent, **link})
 
-        # Linked concepts (tất cả dùng label "MISC" → Concept)
+        # Concepts (label "MISC")
         linked_concepts: List[Dict[str, Any]] = []
         for con in record.get("concept_mentions", []):
             link = self._link_one(con["concept"], "MISC")
             linked_concepts.append({**con, **link})
 
-        # URI cho article và topic
+        # Article and topics
         article_uri = f"http://transmtl.vn/article/{article_id}"
         topic_uris  = [f"{TOPIC_URI}/{t}" for t in topic_list]
 
@@ -763,7 +719,7 @@ class Module3EntityLinker:
 
         return out
 
-    # ── Xử lý batch từ file ─────────────────────────────────
+    # --- Process a file ---
     def link_all(
         self,
         input_jsonl: str,
@@ -804,14 +760,11 @@ class Module3EntityLinker:
         if self.wikidata:
             self.wikidata.save_cache()
             if self.wikidata.failures:
-                LOGGER.warning("%d yêu cầu tới Wikidata không thành công và chưa được lưu; "
-                               "chạy lại Module 3 để tra tiếp.", self.wikidata.failures)
+                LOGGER.warning("%d Wikidata requests failed and were not saved; "
+                               "run module 3 again to retry them.", self.wikidata.failures)
         LOGGER.info("Done. %d processed, %d errors → %s", processed, errors, output_jsonl)
 
 
-# ──────────────────────────────────────────────────────────
-# MAIN
-# ──────────────────────────────────────────────────────────
 if __name__ == "__main__":
     DATA = os.environ.get("OKG_DATA_DIR", "./data")
     device = os.environ.get("OKG_DEVICE", "cuda")
@@ -821,13 +774,11 @@ if __name__ == "__main__":
         wikidata_cache_path=os.path.join(DATA, "wikidata_cache.json"),
         similarity_threshold=0.92,
         use_wikidata=True,
-        # Đặt OKG_EMB_MATCH=0 để TẮT hẳn so khớp embedding (nhanh nhất, chỉ dựa
-        # vào surface + alias + Wikidata).
+        # OKG_EMB_MATCH=0 turns off embedding matching (step 3)
         use_embedding_matching=os.environ.get("OKG_EMB_MATCH", "1").lower()
                                 not in ("0", "false", "no", "off"),
-        # (2) đường dẫn từ điển alias (mặc định lấy OntoKG/aliases.json cạnh module).
         alias_dict_path=os.environ.get("OKG_ALIAS_JSON", None),
-        # (1) nạp alias Wikidata (đặt OKG_WD_ALIASES=0 để tắt nếu muốn nhanh hơn).
+        # OKG_WD_ALIASES=0 turns off the Wikidata aliases
         ingest_wikidata_aliases=os.environ.get("OKG_WD_ALIASES", "1").lower()
                                  not in ("0", "false", "no", "off"),
     )
