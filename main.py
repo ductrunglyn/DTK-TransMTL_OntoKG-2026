@@ -3,14 +3,14 @@
 ==========================================================================
  PIPELINE END-TO-END: TransMTL + OntoKG  —  CHẠY TẤT CẢ BẰNG 1 LỆNH
 ==========================================================================
-Toàn bộ cấu hình (đường dẫn dữ liệu, Neo4j, bật/tắt OntoKG) nằm ở
+Toàn bộ cấu hình (đường dẫn dữ liệu, bật/tắt OntoKG) nằm ở
 `pipeline_config.py`; hyperparameter model nằm ở `conf.py`. Sửa 2 file đó
 là đủ, KHÔNG cần chỉnh path trong từng module nữa.
 
 4 giai đoạn:
   [A] split  : CSV gốc          -> data_split/{train,val,test,trainval}.csv
-  [B] ontokg : module 1-7 (+8)  -> data/kge/entity_embeddings.pt + nạp Neo4j
-  [C] train  : TransMTL trên trainval (truy vấn Neo4j qua module 9 nếu bật KG)
+  [B] ontokg : module 1-7       -> data/kge/entity_embeddings.pt
+  [C] train  : TransMTL trên trainval (truy vấn đồ thị qua module 9 nếu bật KG)
   [D] test   : đánh giá ROUGE / keyphrase trên tập held-out
 
 Cách dùng:
@@ -37,7 +37,7 @@ from split_dataset import split_dataset
 # Tạo "args" mặc định từ pipeline_config (tiện tái sử dụng từ script khác)
 # ──────────────────────────────────────────────────────────
 def make_args(stage="all", use_ontokg=None, skip_existing=False,
-              data_csv=None, pretrained_vec=None, save_path=None, neo4j_pass=None,
+              data_csv=None, pretrained_vec=None, save_path=None,
               cfg_module=None):
     """Tạo 'args' từ một module config. Mặc định dùng pipeline_config; có thể
     truyền config khác qua cfg_module — config đó đi xuyên suốt mọi giai đoạn
@@ -52,13 +52,12 @@ def make_args(stage="all", use_ontokg=None, skip_existing=False,
         data_csv=data_csv or Pc.RAW_DATA_CSV,
         pretrained_vec=pretrained_vec or Pc.PRETRAINED_VEC,
         save_path=save_path or Pc.SAVE_PATH,
-        neo4j_pass=neo4j_pass or Pc.NEO4J_PASSWORD,
         P=Pc,
     )
 
 
 # ──────────────────────────────────────────────────────────
-# Tiện ích chạy 1 module python con (Module 1-8) qua subprocess
+# Tiện ích chạy 1 module python con (Module 1-7) qua subprocess
 # ──────────────────────────────────────────────────────────
 def run_module(script: str, env: dict, output_path: str = None, skip_existing: bool = False):
     if skip_existing and output_path and os.path.exists(output_path):
@@ -86,47 +85,31 @@ def stage_split(args):
 
 
 # ──────────────────────────────────────────────────────────
-# [B] Xây OntoKG (Module 1-7, +8 nếu bật KG) trên trainval
+# [B] Xây OntoKG (Module 1-7) trên trainval
 # ──────────────────────────────────────────────────────────
 def stage_ontokg(args):
-    print("\n" + "=" * 64 + "\n[B] XÂY ONTOKG (Module 1-8) trên trainval\n" + "=" * 64)
+    print("\n" + "=" * 64 + "\n[B] XÂY ONTOKG (Module 1-7) trên trainval\n" + "=" * 64)
     if not os.path.exists(args.P.TRAINVAL_CSV):
         print(f"!!! Chưa có {args.P.TRAINVAL_CSV}. Hãy chạy stage split trước.")
         sys.exit(1)
 
     env = args.P.ontokg_env()
-    env["NEO4J_PASSWORD"] = args.neo4j_pass   # cho phép CLI override
-
     for script in args.P.ONTOKG_MODULES:
         run_module(script, env,
                    output_path=args.P.ONTOKG_MODULE_OUTPUTS.get(script),
                    skip_existing=args.skip_existing)
-
-    backend = getattr(args.P, "ONTOKG_BACKEND", "local")
-    if args.use_ontokg and backend == "neo4j":
-        run_module("OntoKG/module8_neo4j_loader.py", env)   # nạp Neo4j
-    elif args.use_ontokg:
-        print("(Bỏ qua Module 8 — backend='local', train/test đọc thẳng file, "
-              "KHÔNG cần Neo4j)")
-    else:
-        print("(Bỏ qua Module 8 — baseline không OntoKG, không nạp Neo4j)")
 
 
 # ──────────────────────────────────────────────────────────
 # Gom các tham số OntoKG truyền cho train/test
 # ──────────────────────────────────────────────────────────
 def _ontokg_kwargs(args):
-    backend = getattr(args.P, "ONTOKG_BACKEND", "local")
     if not args.use_ontokg:
-        return dict(use_ontokg=False, entity_emb_path=None, entity_idx_path=None,
-                    neo4j_uri=None, neo4j_pass=None, ontokg_backend=backend)
+        return dict(use_ontokg=False, entity_emb_path=None, entity_idx_path=None)
     return dict(
         use_ontokg=True,
         entity_emb_path=args.P.ENTITY_EMB,
         entity_idx_path=args.P.ENTITY_IDX_JSON,
-        neo4j_uri=args.P.NEO4J_URI,
-        neo4j_pass=args.neo4j_pass,
-        ontokg_backend=backend,
     )
 
 
@@ -210,7 +193,6 @@ def main():
     ap.add_argument("--data-csv", dest="data_csv", default=P.RAW_DATA_CSV)
     ap.add_argument("--pretrained-vec", dest="pretrained_vec", default=P.PRETRAINED_VEC)
     ap.add_argument("--save-path", dest="save_path", default=P.SAVE_PATH)
-    ap.add_argument("--neo4j-pass", dest="neo4j_pass", default=P.NEO4J_PASSWORD)
     ap.add_argument("--skip-existing", dest="skip_existing", action="store_true",
                     help="Bỏ qua bước đã có output (resume).")
     ap.add_argument("--test-mode", dest="test_mode", default=None,

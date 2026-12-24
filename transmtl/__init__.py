@@ -12,5 +12,5 @@ Module:
   losses       — hàm mất mát + tiện ích huấn luyện
   evaluation   — chỉ số keyphrase / ROUGE
   fusion       — GraphEncoder (R-GCN+GATv2) + GatedFusion
-  bridge       — OntoKGBridge: truy vấn Neo4j theo article_id
+  bridge       — OntoKGBridge: truy vấn đồ thị theo article_id
 """

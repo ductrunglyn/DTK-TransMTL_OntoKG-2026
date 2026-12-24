@@ -33,7 +33,7 @@ def split_dataset(
 
     # GAN article_id TOAN CUC ON DINH *truoc khi* chia, dua tren chi so hang goc.
     # Nho vay CUNG mot bai bao giu CUNG article_id trong train/val/test/trainval
-    # va trong OntoKG (Neo4j/local). Day la dieu kien de:
+    # va trong OntoKG. Day la dieu kien de:
     #   - OntoKG xay tren trainval (=train+val) co id khop voi luc train tren
     #     train.csv/val.csv,
     #   - test.csv co id RIENG, KHONG nam trong KG (danh gia inductive sach).

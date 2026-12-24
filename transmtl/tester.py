@@ -17,7 +17,7 @@ from .losses import (
     load_checkpoint_state,
     ensure_decoder_sos,
 )
-from .bridge import OntoKGBridge   # OntoKG: truy vấn Neo4j khi test
+from .bridge import OntoKGBridge   # OntoKG: truy vấn đồ thị khi test
 
 seed_everything(42)
 logging.basicConfig(level=logging.INFO)
@@ -84,7 +84,6 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
              mmoe_residual_scale, ignore_index, device, use_mmoe, size_vocab,
              # ── OntoKG params (khớp với train_v2.train_model) ──
              use_ontokg=False, entity_emb_path=None, entity_idx_path=None,
-             neo4j_uri=None, neo4j_pass=None, ontokg_backend="local",
              tokenizer_csv=None,
              # ── Kịch bản đánh giá OntoKG ──
              #   test_mode = "static"  : truy vấn KG theo article_id (chỉ đúng khi
@@ -149,12 +148,10 @@ def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d
     model.load_state_dict(state, strict=False)
     model.eval()
 
-    # OntoKG: khởi tạo bridge (backend 'local' đọc file, hoặc 'neo4j')
+    # OntoKG: khởi tạo bridge (đọc đồ thị từ file)
     bridge = OntoKGBridge(
-        uri=neo4j_uri or "bolt://localhost:7687", user="neo4j",
-        password=neo4j_pass or "password", d_model=d_model, enabled=use_ontokg,
-        backend=ontokg_backend, entity_emb_path=entity_emb_path,
-        entity_idx_path=entity_idx_path,
+        d_model=d_model, enabled=use_ontokg,
+        entity_emb_path=entity_emb_path, entity_idx_path=entity_idx_path,
     )
 
     # OntoKG online/offline augmenter (trích + link entity từ chính văn bản test).

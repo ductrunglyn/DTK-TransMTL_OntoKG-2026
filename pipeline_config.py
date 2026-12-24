@@ -3,7 +3,7 @@
 ==========================================================================
  CẤU HÌNH TRUNG TÂM cho toàn bộ pipeline TransMTL + OntoKG.
 ==========================================================================
-Triết lý: CHỈ cần sửa file NÀY (đường dẫn dữ liệu, Neo4j, bật/tắt OntoKG)
+Triết lý: CHỈ cần sửa file NÀY (đường dẫn dữ liệu, bật/tắt OntoKG)
 và conf.py (hyperparameter của model) là chạy được TOÀN BỘ pipeline bằng
 ĐÚNG MỘT LỆNH:
 
@@ -49,11 +49,9 @@ TEST_RATIO = 0.2
 SEED       = 42
 
 # ───────────────────────── 3. ONTOKG ──────────────────────────────────────
-# True  -> bật OntoKG: cần Neo4j đang chạy, sẽ chạy module1-8 để dựng KG.
-# False -> baseline TransMTL thuần (KHÔNG cần Neo4j). Mặc định baseline.
 # ════════════════ BẬT / TẮT ONTOKG — SỬA NGAY TẠI ĐÂY ════════════════
-#   False = baseline TransMTL thuần  (KHÔNG cần Neo4j, KHÔNG cần run_ontokg.py)
-#   True  = TransMTL + OntoKG         (cần Neo4j + đã chạy run_ontokg.py trước)
+#   False = baseline TransMTL thuần (không cần dựng đồ thị)
+#   True  = TransMTL + OntoKG       (cần dựng đồ thị trước: --stage ontokg)
 # Đây là công tắc thường: chỉ cần đổi True/False. Không phụ thuộc biến môi trường.
 USE_ONTOKG = True
 
@@ -65,12 +63,6 @@ USE_ONTOKG = True
 #   "static"  = truy vấn KG theo article_id (chỉ hợp lệ khi bài test nằm trong KG,
 #               vd đánh giá transductive trên train/val).
 TEST_MODE      = _env("TEST_MODE", "offline")
-
-NEO4J_URI      = _env("NEO4J_URI", "bolt://localhost:7687")
-NEO4J_USER     = _env("NEO4J_USER", "neo4j")
-NEO4J_PASSWORD = _env("NEO4J_PASSWORD", "password")
-NEO4J_DATABASE = _env("NEO4J_DATABASE", "neo4j")
-ONTOKG_BACKEND = _env("ONTOKG_BACKEND", "local")
 
 # Thiết bị cho các module nặng (module3 linking, module7 KGE)
 OKG_DEVICE = _env("OKG_DEVICE", _cfg.DEVICE)
@@ -98,7 +90,7 @@ VAL_DATA_CSV   = VAL_CSV
 TEST_DATA_CSV  = TEST_CSV
 TOKENIZER_CSV  = TRAINVAL_CSV
 
-# OntoKG artifacts (chuỗi module 1 -> 8)
+# OntoKG artifacts (chuỗi module 1 -> 7)
 M1_OUT          = _p(DATA_DIR, "preprocessed_articles.jsonl")
 M2_OUT          = _p(DATA_DIR, "module2_ner_concept.jsonl")
 M3_OUT          = _p(DATA_DIR, "module3_entity_linked.jsonl")
@@ -141,14 +133,10 @@ def ensure_dirs():
 
 
 def ontokg_env():
-    """Biến môi trường truyền cho các module subprocess (1-8) để chúng đọc
-    cùng một cấu hình đường dẫn / Neo4j thay vì path hardcode."""
+    """Biến môi trường truyền cho các module subprocess (1-7) để chúng đọc
+    cùng một cấu hình đường dẫn thay vì path hardcode."""
     env = os.environ.copy()
     env["OKG_DATA_DIR"]   = DATA_DIR
     env["OKG_INPUT_CSV"]  = TRAINVAL_CSV
     env["OKG_DEVICE"]     = OKG_DEVICE
-    env["NEO4J_URI"]      = NEO4J_URI
-    env["NEO4J_USER"]     = NEO4J_USER
-    env["NEO4J_PASSWORD"] = NEO4J_PASSWORD
-    env["NEO4J_DATABASE"] = NEO4J_DATABASE
     return env

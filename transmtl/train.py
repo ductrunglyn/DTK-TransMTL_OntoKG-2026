@@ -11,7 +11,7 @@ from .data import get_loaders, get_loaders_presplit
 from .model import TransformerMTL
 from .preprocessing import load_fasttext_bin_embeddings, seed_everything, convert_tags_to_keyphrases
 from .evaluation import evaluate_keyphrase_lists
-from .bridge import OntoKGBridge   # NEW: cầu nối OntoKG/Neo4j
+from .bridge import OntoKGBridge   # NEW: cầu nối OntoKG
 from .losses import (
     compute_summary_loss_from_logits,
     compute_summary_loss_from_logprobs,
@@ -338,7 +338,6 @@ def train_model(
     num_workers, batch_size, use_mmoe, device, size_vocab,
     # ── OntoKG params (đã bỏ use_synonym, synonym_path) ──
     use_ontokg=False, entity_emb_path=None, entity_idx_path=None,
-    neo4j_uri=None, neo4j_pass=None, ontokg_backend="local",
     # ── Pre-split (chia dữ liệu MỘT LẦN): nếu truyền train_csv thì dùng
     #    train.csv/val.csv riêng + vocab cố định trên tokenizer_csv, KHÔNG re-split.
     train_csv=None, val_csv=None, tokenizer_csv=None, finetune_key_from=None,
@@ -427,12 +426,10 @@ def train_model(
         n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
         print(f"[FT] Backbone ĐÓNG BĂNG. Chỉ train key head + CRF + fusion + GraphEncoder ({n_tr:,} tham số).")
 
-    # NEW: khởi tạo OntoKGBridge (truy vấn Neo4j lúc train/validate)
+    # NEW: khởi tạo OntoKGBridge (truy vấn đồ thị lúc train/validate)
     bridge = OntoKGBridge(
-        uri=neo4j_uri or "bolt://localhost:7687", user="neo4j",
-        password=neo4j_pass or "password", d_model=d_model, enabled=use_ontokg,
-        backend=ontokg_backend, entity_emb_path=entity_emb_path,
-        entity_idx_path=entity_idx_path,
+        d_model=d_model, enabled=use_ontokg,
+        entity_emb_path=entity_emb_path, entity_idx_path=entity_idx_path,
     )
 
     weight_logits = nn.Parameter(torch.zeros(2, device=device))
@@ -649,5 +646,5 @@ def train_model(
                 print(f"⛔ EARLY STOP tại epoch {epoch}: {early_stop_patience} epoch "
                       f"không cải thiện (best val_score={best_val_score:.4f}).")
                 break
-    bridge.close()           # NEW: đóng kết nối Neo4j
+    bridge.close()
     return best_val_score

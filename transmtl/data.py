@@ -1,4 +1,4 @@
-# data_utils.py  (đã thêm article_id để truy vấn OntoKG/Neo4j)
+# data_utils.py  (đã thêm article_id để truy vấn OntoKG)
 import os
 import logging
 import re
@@ -48,7 +48,7 @@ class MultiTaskDataset(Dataset):
                 f"(KHÔNG fallback sang 'keywords')."
             )
 
-        # NEW: article_id để truy vấn subgraph trong Neo4j (OntoKG).
+        # NEW: article_id để truy vấn subgraph trong OntoKG.
         # split_dataset.py đã tạo sẵn cột này; nếu thiếu thì sinh theo chỉ số hàng.
         if "article_id" in df.columns:
             self.article_ids: List[str] = [str(x) for x in df["article_id"].tolist()]

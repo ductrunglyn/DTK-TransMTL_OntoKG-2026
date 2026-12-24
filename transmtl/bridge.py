@@ -1,15 +1,16 @@
 # ontokg_data_bridge.py
 """
-Cau noi giua dataset TransMTL va OntoKG (Neo4j).
-Mat xich con thieu de tich hop: tu article_id -> truy van Neo4j -> kg_batch.
+Cau noi giua dataset TransMTL va OntoKG.
+Mat xich con thieu de tich hop: tu article_id -> truy van do thi -> kg_batch.
 
 Cach dung trong transmtl/train.py / transmtl/tester.py:
 
     from transmtl.bridge import OntoKGBridge
 
     bridge = OntoKGBridge(
-        uri="bolt://localhost:7687", user="neo4j", password="password",
         d_model=300, enabled=use_ontokg,
+        entity_emb_path="data/kge/entity_embeddings.pt",
+        entity_idx_path="data/kge/entity_to_idx.json",
     )
 
     # Trong vong lap batch (dataset da tra them article_ids):
@@ -31,12 +32,10 @@ except ImportError:
 
 
 class OntoKGBridge:
-    """Truy van subgraph tu Neo4j cho ca batch, tra ve kg_batch cho TransMTL."""
+    """Truy van subgraph cho ca batch, tra ve kg_batch cho TransMTL."""
 
-    def __init__(self, uri, user, password, d_model=300,
-                 database="neo4j", enabled=True,
-                 backend="local", entity_emb_path=None, entity_idx_path=None):
-        """backend = 'local' (doc file, KHONG can Neo4j/Docker) hoac 'neo4j'."""
+    def __init__(self, d_model=300, enabled=True,
+                 entity_emb_path=None, entity_idx_path=None):
         self.enabled = enabled
         self.d_model = d_model
         self.retriever = None
@@ -77,29 +76,21 @@ class OntoKGBridge:
         if not enabled:
             return
 
-        if backend == "local":
-            # KHONG can Neo4j: doc thang artifact tren dia (Module 4 + 7).
-            from OntoKG.module9_local_retrieval import LocalKGRetriever
-            if not entity_emb_path or not entity_idx_path:
-                raise ValueError(
-                    "backend='local' can entity_emb_path + entity_idx_path "
-                    "(vd data/kge/entity_embeddings.pt, data/kge/entity_to_idx.json)")
-            # module4_triples.jsonl nam o thu muc data goc = cha cua kge/
-            data_dir = Path(entity_emb_path).resolve().parent.parent
-            triples_jsonl = data_dir / "module4_triples.jsonl"
-            self.retriever = LocalKGRetriever(
-                entity_emb_path=entity_emb_path, entity_idx_path=entity_idx_path,
-                triples_jsonl=str(triples_jsonl), embedding_dim=768,
-            )
-        else:
-            # Import o day de backend local khong can goi neo4j
-            from OntoKG.module9_neo4j_retrieval import Neo4jRetriever
-            # LUU Y: entity embedding trong Neo4j la 768 chieu (tu Module 7),
-            # GraphEncoder se chieu 768 -> d_model. Nen retriever giu dim=768.
-            self.retriever = Neo4jRetriever(
-                uri=uri, user=user, password=password,
-                database=database, embedding_dim=768,
-            )
+        # Doc thang artifact tren dia (Module 4 + 7).
+        from OntoKG.module9_local_retrieval import LocalKGRetriever
+        if not entity_emb_path or not entity_idx_path:
+            raise ValueError(
+                "OntoKGBridge can entity_emb_path + entity_idx_path "
+                "(vd data/kge/entity_embeddings.pt, data/kge/entity_to_idx.json)")
+        # module4_triples.jsonl nam o thu muc data goc = cha cua kge/
+        data_dir = Path(entity_emb_path).resolve().parent.parent
+        triples_jsonl = data_dir / "module4_triples.jsonl"
+        # LUU Y: entity embedding la 768 chieu (tu Module 7), GraphEncoder se
+        # chieu 768 -> d_model. Nen retriever giu dim=768.
+        self.retriever = LocalKGRetriever(
+            entity_emb_path=entity_emb_path, entity_idx_path=entity_idx_path,
+            triples_jsonl=str(triples_jsonl), embedding_dim=768,
+        )
 
     def build_kg_batch(self, article_ids: List[str]) -> Optional[List[Optional[Dict[str, Any]]]]:
         """

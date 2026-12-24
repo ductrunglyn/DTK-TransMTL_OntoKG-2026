@@ -52,7 +52,7 @@ flowchart LR
 
 - **Đồ thị tri thức** gồm các thực thể nối với nhau bằng 9 loại quan hệ. Mỗi thực thể được biểu diễn bằng embedding PhoBERT 768 chiều.
 - **Fusion** đặt riêng cho từng nhánh. Ở nhánh từ khoá, khối fusion không truyền gradient về encoder dùng chung, để tránh ảnh hưởng xấu đến nhánh tóm tắt.
-- **Không cần cơ sở dữ liệu đồ thị.** Mặc định, đồ thị được đọc trực tiếp từ tệp; Neo4j chỉ là tuỳ chọn.
+- **Không cần cơ sở dữ liệu đồ thị.** Đồ thị được đọc trực tiếp từ tệp và lập chỉ mục trong RAM.
 
 ## 2. Cài đặt
 
@@ -367,7 +367,6 @@ Siêu tham số nằm trong [`conf.py`](conf.py), ví dụ `BATCH_SIZE`, `LR_BAS
 | `OKG_UMAP_COMPONENTS` | `50` | Số chiều UMAP ở Module 6; đặt `5` khi chỉ có vài trăm bài |
 | `OKG_COMBINE_ALPHA` | `0.0` | Tỉ lệ trộn embedding TransE vào embedding PhoBERT; `0.0` là chỉ dùng PhoBERT |
 | `OKG_ALIAS_JSON` | `OntoKG/aliases.json` nếu có | Tệp JSON khai báo tên gọi khác của thực thể, dạng `{"Hà Nội": ["HN", "Thủ đô Hà Nội"]}`; không bắt buộc |
-| `ONTOKG_BACKEND` | `local` | Đặt `neo4j` để đọc đồ thị từ Neo4j; cần `pip install neo4j` và các biến `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` |
 
 ## 5. Chạy lại các thí nghiệm
 
@@ -508,7 +507,6 @@ OntoKG/
 ├── module5_kg_construction.py      Dựng đồ thị
 ├── module6_ontology_learning.py    Học bản thể (UMAP + HDBSCAN)
 ├── module7_kge_training.py         Embedding thực thể
-├── module8_*, module9_neo4j_*      Dùng với Neo4j (tuỳ chọn)
 ├── module9_local_retrieval.py      Truy vấn đồ thị từ tệp
 ├── module10_online_inference.py    Dựng đồ thị con cho bài mới lúc test
 ├── benchmark_*.py                  Đánh giá tầng tri thức (mục 5.6)

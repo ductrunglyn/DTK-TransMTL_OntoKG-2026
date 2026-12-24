@@ -1,21 +1,19 @@
 # module9_local_retrieval.py
 """
-Backend TRUY VAN SUBGRAPH KHONG CAN NEO4J / DOCKER.
+TRUY VAN SUBGRAPH tu file, khong can co so du lieu do thi.
 
 Doc thang cac artifact da sinh tren dia (Module 4 + Module 7) va dung
-chi muc trong bo nho, cung cap dung giao dien nhu Neo4jRetriever:
+chi muc trong bo nho, cung cap giao dien:
     get_article_subgraph(article_id) -> {uris, node_feat, edge_index, edge_type, labels}
     subgraph_to_torch(sg)            -> {x, edge_index, edge_type, uris, labels}
     close()
-
-Nho vay TransMTL co the train/test voi OntoKG ma KHONG can dung Neo4j.
 
 Input:
   entity_emb_path   : data/kge/entity_embeddings.pt   (N x 768, tu Module 7)
   entity_idx_path   : data/kge/entity_to_idx.json     (URI -> index)
   triples_jsonl     : data/module4_triples.jsonl      (tu Module 4)
 
-Dependencies: torch, numpy  (KHONG can neo4j)
+Dependencies: torch, numpy
 """
 from __future__ import annotations
 
@@ -44,8 +42,7 @@ if not LOGGER.handlers:
 ARTICLE_PREFIX = "http://transmtl.vn/article/"
 
 # Cac quan he ngu nghia (ten camelCase nhu trong module4_triples.jsonl).
-# Thu tu nay TRUNG voi SEMANTIC_RELATIONS cua module9_neo4j_retrieval.py
-# de id quan he nhat quan giua hai backend.
+# KHONG doi thu tu: id quan he da duoc hoc trong checkpoint.
 SEMANTIC_RELATIONS = [
     "occursAt", "occursOn", "organizedBy", "participatesIn",
     "locatedIn", "manages", "hasPart", "causedBy", "relatedTo",
@@ -163,7 +160,7 @@ class LocalKGRetriever:
         }
 
     def get_article_subgraph(self, article_id: str) -> Dict[str, Any]:
-        """Tra ve subgraph 1 bai bao, dinh dang giong Neo4jRetriever."""
+        """Tra ve subgraph 1 bai bao."""
         ents = self.article_entities.get(str(article_id))
         if not ents:
             return self._empty_subgraph()
