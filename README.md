@@ -6,7 +6,7 @@
 
 ## Description
 
-Given a Vietnamese news article, the model produces a **summary** and a **list of keyphrases** in a single pass. This repository contains the code of the paper *Knowledge-Internalizing Multi-Task Learning for Vietnamese Text Summarization and Keyphrase Extraction with an Ontology-Grounded Knowledge Graph*. It has two parts:
+Given a Vietnamese news article, the model produces a **summary** and a **list of keyphrases** in a single pass. This repository contains the code of the paper *TransMTL++ with gradient-isolated knowledge graph fusion for Vietnamese news summarization and keyphrase extraction*. It has two parts:
 
 - **TransMTL**: a multi-task Transformer with a shared encoder and an MMoE layer, followed by a summary branch (decoder with a copy mechanism) and a keyphrase branch (CRF).
 - **OntoKG**: a pipeline that builds a knowledge graph automatically from the training articles and feeds this knowledge to both branches of TransMTL.
@@ -29,13 +29,13 @@ TransMTL can also be run alone, as a baseline, without building the knowledge gr
 
 ## Dataset information
 
-**Download:** [Google Drive folder with the data of the paper](https://drive.google.com/drive/folders/1crU4gcElwFOpH0EFTAT-8VbaEEbtGVMd?usp=sharing) (the commands are in [Data](#data)).
+**Download:** [VN-News on Mendeley Data](https://doi.org/10.17632/4tgx3wm6m3.1), DOI `10.17632/4tgx3wm6m3.1`. A copy that is already split is in a [Google Drive folder](https://drive.google.com/drive/folders/1crU4gcElwFOpH0EFTAT-8VbaEEbtGVMd?usp=sharing). The commands are in [Data](#data).
 
-The corpus contains 32,521 Vietnamese news articles collected by the authors from online newspapers. Each article comes with a reference summary and reference keyphrases.
+The corpus contains 32,521 Vietnamese news articles collected by the authors from online newspapers. Each article comes with a reference summary and reference keyphrases. The keyphrases were provided by the source and supplemented automatically so that every article has them.
 
-| File on Google Drive | Articles | Use |
+| File | Articles | Use |
 |---|---:|---|
-| `VN-News-Full.csv` | 32,521 | whole corpus |
+| `VN-News` on Mendeley Data (`VN-News-Full.csv` on Google Drive) | 32,521 | whole corpus |
 | `data_split/train.csv` | 19,513 | training |
 | `data_split/val.csv` | 6,504 | validation |
 | `data_split/test.csv` | 6,504 | test |
@@ -57,7 +57,7 @@ The files are UTF-8 CSV files with one article per row. The code reads these col
 - The topic labels mean: `con_nguoi` people, `khoa_hoc` science, `kinh_te` economy, `giao_duc` education, `chinh_tri` politics, `y_te` health, `moi_truong` environment.
 - On average an article has 662 words, a summary 31 words, and there are 4.2 keyphrases per article (words separated by spaces).
 
-**Terms of use.** The article texts belong to the newspapers that published them. The data are provided for research and for checking the results of the paper, and may not be redistributed.
+**Terms of use.** The dataset is released under the [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) license; please cite it as shown in [Citation](#citation). The article texts belong to the newspapers that published them.
 
 ## Code information
 
@@ -176,7 +176,19 @@ The result must be the file `word_embedding_pretrain/cc.vi.300.bin`. Without thi
 
 ### Data
 
-Download the [Google Drive folder](https://drive.google.com/drive/folders/1crU4gcElwFOpH0EFTAT-8VbaEEbtGVMd?usp=sharing) and move the files to the places where the code expects them:
+1. Open [Mendeley Data](https://doi.org/10.17632/4tgx3wm6m3.1) in a browser and download the file `VN-News` (147 MB, a CSV file without extension).
+2. Move it to the place where the code expects it and create the split:
+
+```bash
+mkdir -p data
+mv ~/Downloads/VN-News data/tintuc_gen_final.csv
+sha256sum data/tintuc_gen_final.csv   # b70ce7e8da255a19532347f8e3f42bf436c2e4dd45fb67ab0dcf5dff1fa37a87
+python main.py --stage split
+```
+
+The split uses a fixed seed (42) and gives exactly the training, validation and test sets of the paper.
+
+**Alternative.** The [Google Drive folder](https://drive.google.com/drive/folders/1crU4gcElwFOpH0EFTAT-8VbaEEbtGVMd?usp=sharing) holds the same corpus and the split files:
 
 ```bash
 pip install gdown
@@ -188,8 +200,6 @@ mv "Data VN-News/data_split/"*.csv data_split/
 ```
 
 If `gdown` is refused by Google Drive, download the folder in a browser and move the files in the same way.
-
-`data_split/` already holds the split of the paper. `python main.py --stage split` creates the same files again from `data/tintuc_gen_final.csv`.
 
 **Using your own data.** Put a CSV file with the columns `title`, `summary`, `content`, `publish_time`, `topic` and `cleaned_keywords` at `data/tintuc_gen_final.csv`, then run `python main.py --stage split`. The column `article_id` is optional; it is generated when missing and must be unique when present. Check the file first:
 
@@ -593,11 +603,24 @@ The paper has not been published yet. Until then, please cite the manuscript and
 
 ```bibtex
 @unpublished{dinh2026transmtlontokg,
-  title  = {Knowledge-Internalizing Multi-Task Learning for Vietnamese Text Summarization and
-            Keyphrase Extraction with an Ontology-Grounded Knowledge Graph},
+  title  = {{TransMTL++} with gradient-isolated knowledge graph fusion for {Vietnamese} news
+            summarization and keyphrase extraction},
   author = {Dinh, Thu Khanh and Hoang, Duc Trung and Vu, Duc Thi and Le, Hoang Son},
   year   = {2026},
   note   = {Manuscript. Code: https://github.com/ductrunglyn/DTK-TransMTL_OntoKG-2026}
+}
+```
+
+Dataset:
+
+```bibtex
+@misc{hoang2026vnnews,
+  title     = {VN-News: A Vietnamese News Dataset for Text Summarization and Keyword Extraction},
+  author    = {Hoang, Duc Trung},
+  year      = {2026},
+  publisher = {Mendeley Data},
+  version   = {1},
+  doi       = {10.17632/4tgx3wm6m3.1}
 }
 ```
 
@@ -606,5 +629,5 @@ This work uses [fastText](https://fasttext.cc/docs/en/crawl-vectors.html), [PhoB
 ## License and contributing
 
 - **Code.** No license has been chosen yet. Until a `LICENSE` file is added, all rights are reserved by the authors; please contact them before reusing the code.
-- **Data.** See the terms of use in [Dataset information](#dataset-information).
+- **Data.** CC BY 4.0, see the terms of use in [Dataset information](#dataset-information).
 - **Contributing.** Report problems and suggestions in the [issue tracker](https://github.com/ductrunglyn/DTK-TransMTL_OntoKG-2026/issues). For a pull request, describe the change, keep code and comments in English, and run the installation check in [Code and environment](#code-and-environment) before submitting.
